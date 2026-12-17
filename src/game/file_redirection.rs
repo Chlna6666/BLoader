@@ -420,6 +420,17 @@ impl RuntimeRule {
     }
 }
 
+/// Resolve the same data root as the game, without creating rule targets or installing hooks.
+pub(crate) fn audit_root(config: &Config, game_dir: &Path, edition: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(env::var_os("APPDATA")?).join(edition);
+    let state = RedirectionState::from_config(config, game_dir);
+    match state.redirect_absolute_path(root.to_str()?) {
+        Some(target) => Some(PathBuf::from(target)),
+        None if config.enable_redirection => None,
+        None => Some(root),
+    }
+}
+
 fn default_redirection_root(config: &Config, game_dir: &Path) -> Option<String> {
     let configured = config.redirection_root.trim();
     if configured.is_empty() {
@@ -1844,6 +1855,19 @@ fn wide_null(path: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_destination_tracks_isolation_without_creating_directories() {
+        let game = Path::new(r"C:\BLoader-preflight-fixture");
+        let mut config = Config::default();
+        let Some(appdata) = env::var_os("APPDATA") else { return };
+        let edition = "Minecraft Bedrock Preview";
+        assert_eq!(audit_root(&config, game, edition), Some(PathBuf::from(appdata).join(edition)));
+        config.enable_redirection = true;
+        assert_eq!(audit_root(&config, game, edition), Some(game.join("Minecraft Bedrock")));
+        config.redirection_root = "Custom".into();
+        assert_eq!(audit_root(&config, game, edition), Some(game.join("Custom")));
+    }
 
     fn state_with_rule(source: &str, target: &str) -> RedirectionState {
         let mut rules = vec![

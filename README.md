@@ -314,7 +314,8 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 | `enable_network_hooks` | `false` | 网络 Hook 总开关 |
 | `network_verbose` | `false` | 逐包详细日志 |
 | `enable_p2p_redirection` | `false` | P2P 重定向开关 |
-| `enable_mc_bug_fix` | `true` | 内置游戏问题修复 |
+| `enable_mc_bug_fix` | `true` | 内置游戏问题修复，含[解包版文件选择器兼容](docs/UNPACKAGED.md) |
+| `audit_resource_packs` | `false` | 仅在显式开启时对已识别的解包实例做[只读资源包预检](docs/UNPACKAGED.md)，不阻断、不修改文件 |
 | `enable_cosmetics` | `true` | 内置披风模块总开关（详见下文） |
 
 XUser Bridge 不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效一次性会话激活。

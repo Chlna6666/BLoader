@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "BLoader"
-version = "0.2.119"
+version = "0.2.120"
 dependencies = [
  "aes",
  "base64",
@@ -15,6 +15,7 @@ dependencies = [
  "minhook",
  "notify",
  "parking_lot",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -710,6 +711,15 @@ name = "regex-syntax"
 version = "0.8.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
+
+[[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rustversion"

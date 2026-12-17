@@ -67,6 +67,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub enable_mc_bug_fix: bool,
 
+    /// Local, read-only startup report. Older config files remain untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_resource_packs: Option<bool>,
+
     #[serde(default = "default_net_hex_bytes")]
     pub network_log_hex_bytes: usize,
 
@@ -145,6 +149,7 @@ impl Default for Config {
             p2p_target_ip: String::new(),
             network_listen_port: default_network_listen_port(),
             enable_mc_bug_fix: true,
+            audit_resource_packs: None,
             network_log_hex_bytes: 0,
             network_verbose: false,
             network_ignore_ports: default_ignore_ports(),
@@ -404,6 +409,13 @@ mod tests {
         assert!(parsed.vanilla_skin_pack_redirect.is_none());
         assert_eq!(parsed.log_archive_days, DEFAULT_LOG_ARCHIVE_DAYS);
         assert!(parsed.enable_community_capes);
+        assert_eq!(parsed.audit_resource_packs, None);
+        assert!(serde_json::to_value(parsed)
+            .unwrap()
+            .get("audit_resource_packs")
+            .is_none());
+        let audit: Config = serde_json::from_str(r#"{"audit_resource_packs":true}"#).unwrap();
+        assert_eq!(audit.audit_resource_packs, Some(true));
     }
 
     #[test]

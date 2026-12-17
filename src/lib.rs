@@ -113,6 +113,9 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
         "bootstrap.xuser_bridge.premain.begin execution={execution_mode} loader_lock=released"
     ));
     crate::bootstrap::xuser_bridge::initialize_before_mods();
+    if execution_mode == "oep-gated-startup-thread" && config.enable_mc_bug_fix {
+        crate::bootstrap::unpackaged::prepare(&config);
+    }
     if !config.disable_mod_loading {
         crate::virtual_mods::initialize();
     }

@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "BLoader"
-version = "0.2.119"
+version = "0.2.120"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/Chlna6666/BLoader"
@@ -22,6 +22,7 @@ default = []
 chrono = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+roxmltree = "0.21"
 minhook = "0.9.0"
 notify = "8.2.0"
 parking_lot = "0.12.3"
@@ -42,7 +43,7 @@ zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 # Windows API
 [dependencies.windows]
 version = "0.62.2"
-features = ["Win32_Foundation", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_UI", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Environment", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_Kernel", "Win32_Networking_WinSock", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp"]
+features = ["Win32_Foundation", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_UI", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Environment", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_Kernel", "Win32_Networking_WinSock", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT"]
 [build-dependencies]
 winres = "0.1"
 
