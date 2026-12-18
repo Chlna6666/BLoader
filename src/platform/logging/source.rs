@@ -59,11 +59,13 @@ impl CapturedSource {
 /// `None` means the call came from BLoader itself or from code that owns no
 /// module (JIT/heap stubs) and must not be re-captured.
 pub fn scope_for_frames(frames: &[usize]) -> Option<String> {
-    let paths = frames
-        .iter()
-        .filter_map(|address| module_path_for_address(*address))
-        .collect::<Vec<_>>();
-    classify_frame_paths(&paths)
+    classify_frame_paths_in(
+        frames
+            .iter()
+            .filter_map(|&address| module_path_for_address(address)),
+        exe_dir(),
+        main_module(),
+    )
 }
 
 pub fn classify_frame_paths(paths: &[PathBuf]) -> Option<String> {
@@ -71,11 +73,12 @@ pub fn classify_frame_paths(paths: &[PathBuf]) -> Option<String> {
 }
 
 fn classify_frame_paths_in(
-    paths: &[PathBuf],
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
     exe_dir: &Path,
     main_module: &Path,
 ) -> Option<String> {
     for path in paths {
+        let path = path.as_ref();
         let stem = path
             .file_stem()
             .and_then(|value| value.to_str())
@@ -90,7 +93,7 @@ fn classify_frame_paths_in(
 }
 
 fn classify_path_in(path: &Path, exe_dir: &Path, main_module: &Path) -> Option<String> {
-    let raw = path.to_string_lossy().to_string();
+    let raw = path.to_string_lossy();
     if let Some(identity) = crate::platform::mod_diagnostics::find_by_module_path(&raw) {
         return Some(format!("mod:{}", identity.name));
     }

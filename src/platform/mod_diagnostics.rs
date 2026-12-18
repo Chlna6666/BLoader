@@ -1,8 +1,10 @@
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use aho_corasick::AhoCorasick;
 use chrono::Local;
 use serde::Serialize;
 use windows::Win32::Foundation::HMODULE;
@@ -53,14 +55,114 @@ pub struct ModScopeGuard {
     token: u64,
 }
 
-static MODS: OnceLock<Mutex<Vec<ModIdentity>>> = OnceLock::new();
+#[derive(Default)]
+struct Registry {
+    entries: Vec<ModIdentity>,
+    by_path: HashMap<String, usize>,
+    owners: Option<Owners>,
+}
+
+struct Owners {
+    exact: HashMap<String, (usize, bool)>,
+    body: Option<(AhoCorasick, Vec<Option<usize>>)>,
+}
+
+impl Owners {
+    fn build(mods: &[ModIdentity]) -> Self {
+        let mut exact = HashMap::<String, (usize, bool)>::new();
+        for (i, m) in mods.iter().enumerate() {
+            for alias in &m.aliases {
+                exact
+                    .entry(alias.to_ascii_lowercase())
+                    .and_modify(|(first, ambiguous)| *ambiguous |= *first != i)
+                    .or_insert((i, false));
+            }
+        }
+        let body =
+            if exact.len() <= 16_384 && exact.keys().map(String::len).sum::<usize>() <= 2 << 20 {
+                let (patterns, owners): (Vec<_>, Vec<_>) = exact
+                    .iter()
+                    .filter(|(alias, _)| alias.len() >= 4)
+                    .map(|(alias, &(i, ambiguous))| (alias, (!ambiguous).then_some(i)))
+                    .unzip();
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(patterns)
+                    .ok()
+                    .map(|re| (re, owners))
+            } else {
+                None
+            };
+        Self { exact, body }
+    }
+
+    fn resolve(&self, mods: &[ModIdentity], line: &str) -> Option<usize> {
+        if let Some(prefix) = bracket_prefix(line).or_else(|| token_prefix(line)) {
+            if mods.first().is_some_and(|m| {
+                m.aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(prefix))
+            }) {
+                return Some(0);
+            }
+            let text = if prefix.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(prefix.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(prefix)
+            };
+            if let Some(&(i, _)) = self.exact.get(text.as_ref()) {
+                return Some(i);
+            }
+        }
+        let Some((re, owners)) = &self.body else {
+            // Preserve ownership semantics for exceptionally large registries.
+            let lower = line.to_ascii_lowercase();
+            let mut candidates = mods.iter().enumerate().filter(|(_, m)| {
+                m.aliases
+                    .iter()
+                    .any(|alias| alias.len() >= 4 && lower.contains(&alias.to_ascii_lowercase()))
+            });
+            let (i, _) = candidates.next()?;
+            return candidates.next().is_none().then_some(i);
+        };
+        let mut single = None;
+        // Must include overlapping aliases: two different owners remain
+        // ambiguous even when one Mod name contains the other.
+        for found in re.find_overlapping_iter(line) {
+            let i = owners[found.pattern().as_usize()]?;
+            if single.is_some_and(|previous| previous != i) {
+                return None;
+            }
+            single = Some(i);
+        }
+        single
+    }
+}
+
+impl Registry {
+    fn push(&mut self, key: String, identity: ModIdentity) {
+        self.by_path.insert(key, self.entries.len());
+        self.entries.push(identity);
+        self.owners = None;
+    }
+
+    fn resolve_output(&mut self, line: &str) -> Option<&ModIdentity> {
+        let index = self
+            .owners
+            .get_or_insert_with(|| Owners::build(&self.entries))
+            .resolve(&self.entries, line)?;
+        self.entries.get(index)
+    }
+}
+
+static MODS: OnceLock<Mutex<Registry>> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<VecDeque<LifecycleEvent>>> = OnceLock::new();
 static ACTIVE_SCOPES: OnceLock<Mutex<Vec<ActiveScope>>> = OnceLock::new();
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCOPE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn mods() -> &'static Mutex<Vec<ModIdentity>> {
-    MODS.get_or_init(|| Mutex::new(Vec::new()))
+fn mods() -> &'static Mutex<Registry> {
+    MODS.get_or_init(|| Mutex::new(Registry::default()))
 }
 
 fn events() -> &'static Mutex<VecDeque<LifecycleEvent>> {
@@ -107,13 +209,15 @@ pub fn register_discovered(
     let name = name.into();
     let kind = kind.into();
     let canonical = canonical_text(dll_path);
+    let key = path_key(&canonical);
     let aliases = default_aliases(&id, &name, dll_path, &aliases);
     let mut registry = mods().lock().unwrap_or_else(|error| error.into_inner());
 
-    if let Some(existing) = registry
-        .iter_mut()
-        .find(|item| paths_equal_text(&item.dll_path, &canonical))
-    {
+    if let Some(&i) = registry.by_path.get(&key) {
+        if registry.entries[i].aliases != aliases {
+            registry.owners = None;
+        }
+        let existing = &mut registry.entries[i];
         existing.id = id;
         existing.name = name;
         existing.version = version;
@@ -132,7 +236,7 @@ pub fn register_discovered(
         module_handle: None,
         state: "discovered".to_string(),
     };
-    registry.push(identity.clone());
+    registry.push(key, identity.clone());
     drop(registry);
     record_lifecycle(&identity, "discovered", "manifest accepted");
     identity
@@ -164,12 +268,15 @@ pub fn mark_crashed(identity: &ModIdentity, phase: &str, detail: &str) {
     record_lifecycle(&updated, "crash", &format!("{phase}: {detail}"));
 }
 
-fn update_identity(identity: &ModIdentity, module_handle: Option<String>, state: &str) -> ModIdentity {
+fn update_identity(
+    identity: &ModIdentity,
+    module_handle: Option<String>,
+    state: &str,
+) -> ModIdentity {
+    let key = path_key(&identity.dll_path);
     let mut registry = mods().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(existing) = registry
-        .iter_mut()
-        .find(|item| paths_equal_text(&item.dll_path, &identity.dll_path))
-    {
+    if let Some(&i) = registry.by_path.get(&key) {
+        let existing = &mut registry.entries[i];
         if module_handle.is_some() {
             existing.module_handle = module_handle;
         }
@@ -180,7 +287,7 @@ fn update_identity(identity: &ModIdentity, module_handle: Option<String>, state:
     let mut inserted = identity.clone();
     inserted.module_handle = module_handle;
     inserted.state = state.to_string();
-    registry.push(inserted.clone());
+    registry.push(key, inserted.clone());
     inserted
 }
 
@@ -241,7 +348,19 @@ pub fn all_mods() -> Vec<ModIdentity> {
     mods()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .entries
         .clone()
+}
+
+pub fn ready_ids() -> HashSet<String> {
+    mods()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entries
+        .iter()
+        .filter(|m| m.state == "loaded")
+        .flat_map(|m| [m.id.to_ascii_lowercase(), m.name.to_ascii_lowercase()])
+        .collect()
 }
 
 pub fn active_identity() -> Option<ModIdentity> {
@@ -250,6 +369,9 @@ pub fn active_identity() -> Option<ModIdentity> {
         .unwrap_or_else(|error| error.into_inner());
     if scopes.len() == 1 {
         return scopes.first().map(|scope| scope.identity.clone());
+    }
+    if scopes.is_empty() {
+        return None;
     }
 
     let current_thread = unsafe { GetCurrentThreadId() };
@@ -281,41 +403,20 @@ pub fn active_context_text() -> String {
 }
 
 pub fn resolve_output_owner(line: &str) -> Option<ModIdentity> {
-    if let Some(active) = active_identity() {
-        return Some(active);
-    }
-
-    let prefix = bracket_prefix(line).or_else(|| token_prefix(line));
-    let registry = mods().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(prefix) = prefix {
-        if let Some(identity) = registry.iter().find(|identity| {
-            identity
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(prefix))
-        }) {
-            return Some(identity.clone());
-        }
-    }
-
-    let lower = line.to_ascii_lowercase();
-    let mut candidates = registry
-        .iter()
-        .filter(|identity| {
-            identity
-                .aliases
-                .iter()
-                .any(|alias| alias.len() >= 4 && lower.contains(&alias.to_ascii_lowercase()))
-        })
-        .cloned();
-    let first = candidates.next()?;
-    candidates.next().is_none().then_some(first)
+    active_identity().or_else(|| {
+        mods()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .resolve_output(line)
+            .cloned()
+    })
 }
 
 pub fn find_by_name(name: &str) -> Option<ModIdentity> {
     mods()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .entries
         .iter()
         .find(|identity| {
             identity.name.eq_ignore_ascii_case(name)
@@ -329,11 +430,10 @@ pub fn find_by_name(name: &str) -> Option<ModIdentity> {
 }
 
 pub fn find_by_module_path(path: &str) -> Option<ModIdentity> {
-    mods()
-        .try_lock()
-        .ok()?
-        .iter()
-        .find(|identity| paths_equal_text(&identity.dll_path, path))
+    let registry = mods().try_lock().ok()?;
+    registry
+        .entries
+        .get(*registry.by_path.get(&path_key(path))?)
         .cloned()
 }
 
@@ -368,10 +468,11 @@ pub fn inventory_text() -> String {
     let Ok(registry) = mods().try_lock() else {
         return "<mod-registry-lock-unavailable>".to_string();
     };
-    if registry.is_empty() {
+    if registry.entries.is_empty() {
         return "<none>".to_string();
     }
     registry
+        .entries
         .iter()
         .map(|identity| {
             format!(
@@ -496,7 +597,65 @@ fn canonical_text(path: &Path) -> String {
         .to_string()
 }
 
-fn paths_equal_text(left: &str, right: &str) -> bool {
-    left.replace('/', "\\")
-        .eq_ignore_ascii_case(&right.replace('/', "\\"))
+fn path_key(path: &str) -> String {
+    let mut path = path.replace('/', "\\");
+    path.make_ascii_lowercase();
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn entry(name: &str, aliases: &[&str]) -> ModIdentity {
+        ModIdentity {
+            id: name.into(),
+            name: name.into(),
+            version: None,
+            kind: "test".into(),
+            dll_path: format!(r"D:\Mod\{name}.dll"),
+            aliases: aliases.iter().map(|a| (*a).into()).collect(),
+            module_handle: None,
+            state: "loaded".into(),
+        }
+    }
+
+    #[test]
+    fn exact_priority_and_overlapping_aliases_preserve_ownership() {
+        let entries = [
+            entry("M1", &["core", "core-kit", "abc", "地图"]),
+            entry("M2", &["Core", "kitpack", "distinct"]),
+        ];
+        let index = Owners::build(&entries);
+        for (line, expected) in [
+            ("[Core] prefix chooses first", Some(0)),
+            ("DISTINCT: other", Some(1)),
+            ("event caught in Core-Kit", None),
+            ("event contains kitpack and DISTINCT", Some(1)),
+            ("event contains kitpack and 地图", None),
+            ("event contains 地图", Some(0)),
+            ("event mentions abc only", None),
+            ("missing alias", None),
+        ] {
+            assert_eq!(index.resolve(&entries, line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn changing_registry_rebuilds_alias_search_without_reassigning_path_order() {
+        let mut registry = Registry::default();
+        let old = entry("M1", &["firstalias"]);
+        registry.push(path_key(&old.dll_path), old);
+        assert!(registry.resolve_output("contains firstalias").is_some());
+        let duplicate = entry("M2", &["firstalias"]);
+        registry.push(path_key(&duplicate.dll_path), duplicate);
+        assert!(registry.resolve_output("contains firstalias").is_none());
+        assert_eq!(
+            registry
+                .resolve_output("[firstalias] exact prefix")
+                .unwrap()
+                .id,
+            "M1"
+        );
+        assert_eq!(registry.by_path[&path_key(r"d:/mod/M2.dll")], 1);
+    }
 }

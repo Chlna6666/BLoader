@@ -7,6 +7,7 @@ name = "BLoader"
 version = "0.2.121"
 dependencies = [
  "aes",
+ "aho-corasick",
  "base64",
  "brotli",
  "chrono",
