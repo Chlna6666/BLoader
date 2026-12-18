@@ -20,6 +20,8 @@ const PIPE_VERSION: u32 = 1;
 const PIPE_HEADER_SIZE: usize = 80;
 const MAX_PAYLOAD_SIZE: usize = 256 * 1024;
 const MIN_TOKEN_REMAINING_SECONDS: u64 = 30;
+const MAX_GAMER_PICTURE_BYTES: usize = 128 * 1024;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const OPEN_EXISTING: u32 = 3;
@@ -108,6 +110,7 @@ pub struct Session {
     pub privileges: Vec<u32>,
     pub tokens: Vec<TokenRecord>,
     pub signing_key: SigningKey,
+    pub gamer_picture_png: Option<Vec<u8>>,
 }
 
 unsafe impl Send for Session {}
@@ -161,6 +164,9 @@ struct WireDocument {
     lic_rp: Option<String>,
     #[serde(default)]
     lic_expiry_epoch: Option<String>,
+
+    #[serde(default)]
+    gamer_picture_b64: Option<String>,
 }
 
 /// Opens exactly one BMCBL pipe named for the current Minecraft PID. If the
@@ -329,6 +335,24 @@ fn parse_session(payload: &[u8]) -> Result<Session, String> {
         _ => return Err("incomplete licensing token".to_string()),
     }
 
+    let gamer_picture_png = match document
+        .gamer_picture_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(encoded) => {
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| "invalid gamer picture encoding".to_string())?;
+            if bytes.len() > MAX_GAMER_PICTURE_BYTES || !bytes.starts_with(&PNG_SIGNATURE) {
+                return Err("invalid gamer picture payload".to_string());
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+
     Ok(Session {
         xuid,
         local_id: XUserLocalId { value: local_id },
@@ -337,6 +361,7 @@ fn parse_session(payload: &[u8]) -> Result<Session, String> {
         privileges,
         tokens,
         signing_key,
+        gamer_picture_png,
     })
 }
 

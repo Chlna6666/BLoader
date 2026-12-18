@@ -527,6 +527,119 @@ unsafe extern "system" fn stub_boolean(_interface: *mut c_void) -> u8 {
     0
 }
 
+static GAMER_PICTURE_IDENTITY: u8 = 0x47;
+const GAMER_PICTURE_NAME: &[u8] = b"XUserGetGamerPictureAsync ";
+
+struct GamerPictureContext {
+    bytes: Vec<u8>,
+}
+
+unsafe extern "system" fn gamer_picture_provider(
+    operation: XAsyncOp,
+    provider_data: *const XAsyncProviderData,
+) -> HResult {
+    if provider_data.is_null() {
+        return E_POINTER;
+    }
+    let provider_data = unsafe { &*provider_data };
+    let context = provider_data.context.cast::<GamerPictureContext>();
+    if context.is_null() {
+        return E_POINTER;
+    }
+
+    match operation {
+        XAsyncOp::Begin => unsafe { xasync::schedule(provider_data.async_block, 0) },
+        XAsyncOp::DoWork => {
+            let required_size = unsafe { (&*context).bytes.len() };
+            unsafe { xasync::complete(provider_data.async_block, S_OK, required_size) };
+            S_OK
+        }
+        XAsyncOp::GetResult => {
+            let bytes = unsafe { &(&*context).bytes };
+            if provider_data.buffer.is_null() || provider_data.buffer_size < bytes.len() {
+                return E_NOT_SUFFICIENT_BUFFER;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    provider_data.buffer.cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            S_OK
+        }
+        XAsyncOp::Cancel => S_OK,
+        XAsyncOp::Cleanup => {
+            unsafe {
+                drop(Box::from_raw(context));
+            }
+            S_OK
+        }
+    }
+}
+
+unsafe extern "system" fn get_gamer_picture_async(
+    _interface: *mut c_void,
+    user: XUserHandle,
+    _picture_size: u32,
+    async_block: *mut XAsyncBlock,
+) -> HResult {
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    if !valid_user(user) {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = session().and_then(|session| session.gamer_picture_png.clone()) else {
+        return E_FAIL;
+    };
+    let context = Box::into_raw(Box::new(GamerPictureContext { bytes }));
+    let result = unsafe {
+        xasync::begin(
+            async_block,
+            context.cast(),
+            (&GAMER_PICTURE_IDENTITY as *const u8).cast(),
+            GAMER_PICTURE_NAME.as_ptr().cast(),
+            gamer_picture_provider,
+        )
+    };
+    if result < 0 {
+        unsafe {
+            drop(Box::from_raw(context));
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn get_gamer_picture_result_size(
+    _interface: *mut c_void,
+    async_block: *mut XAsyncBlock,
+    buffer_size: *mut usize,
+) -> HResult {
+    unsafe { xasync::get_result_size(async_block, buffer_size) }
+}
+
+unsafe extern "system" fn get_gamer_picture_result(
+    _interface: *mut c_void,
+    async_block: *mut XAsyncBlock,
+    buffer_size: usize,
+    buffer: *mut c_void,
+    buffer_used: *mut usize,
+) -> HResult {
+    if async_block.is_null() || buffer.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        xasync::get_result(
+            async_block,
+            (&GAMER_PICTURE_IDENTITY as *const u8).cast(),
+            buffer_size,
+            buffer,
+            buffer_used,
+        )
+    }
+}
+
 fn user_vtable() -> *const XUserVtable {
     USER_VTABLE.get_or_init(|| XUserVtable {
         slots: [
@@ -546,9 +659,9 @@ fn user_vtable() -> *const XUserVtable {
             get_is_guest as usize,
             get_state as usize,
             stub_hresult as usize,
-            stub_hresult as usize,
-            stub_hresult as usize,
-            stub_hresult as usize,
+            get_gamer_picture_async as usize,
+            get_gamer_picture_result_size as usize,
+            get_gamer_picture_result as usize,
             get_age_group as usize,
             check_privilege as usize,
             stub_hresult as usize,
