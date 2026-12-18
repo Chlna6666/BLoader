@@ -170,7 +170,16 @@ pub fn prepare(config: &crate::config::Config) {
         .ok()
         .and_then(|worker| worker.join().ok())
         .unwrap_or(Outcome::Skipped("worker-unavailable"));
-    logging::scoped_info_message("unpackaged-picker", &format!("{outcome:?}"));
+    if matches!(outcome, Outcome::Unavailable("create" | "add", _)) {
+        logging::scoped_warn_message(
+            "unpackaged-picker",
+            &format!(
+                "{outcome:?}: Windows could not add the package. Check Microsoft's Windows App Runtime 1.8 x64 (at least 8000.770.947.0) from the official Windows App SDK site; no DLL was downloaded or copied."
+            ),
+        );
+    } else {
+        logging::scoped_info_message("unpackaged-picker", &format!("{outcome:?}"));
+    }
 }
 
 // Win11-only functions must never become hard imports: BLoader is used on

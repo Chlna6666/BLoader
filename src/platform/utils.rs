@@ -1,5 +1,6 @@
 // src/utils.rs
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,16 +74,20 @@ pub fn get_loader_directory() -> PathBuf {
 }
 
 pub fn get_module_path(module: usize) -> PathBuf {
-    unsafe {
-        let mut buffer = vec![0u16; 32_768];
-        let handle = (module != 0).then_some(HMODULE(module as *mut _));
-        let len = GetModuleFileNameW(handle, &mut buffer);
-        if len > 0 {
-            PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]))
-        } else {
-            PathBuf::new()
-        }
+    let handle = (module != 0).then_some(HMODULE(module as *mut _));
+    let mut short = [0u16; 260];
+    let len = unsafe { GetModuleFileNameW(handle, &mut short) } as usize;
+    if len < short.len() {
+        return PathBuf::from(String::from_utf16_lossy(&short[..len]));
     }
+    // Only long paths need heap storage. A return equal to nSize is
+    // truncation, not a path that may be used for verification.
+    let mut long = vec![0u16; 32_768];
+    let len = unsafe { GetModuleFileNameW(handle, &mut long) } as usize;
+    if len >= long.len() {
+        return PathBuf::new();
+    }
+    PathBuf::from(String::from_utf16_lossy(&long[..len]))
 }
 
 pub fn get_module_directory(module: usize) -> PathBuf {
@@ -143,6 +148,77 @@ pub fn read_file_version(path: &Path) -> Option<String> {
 
 pub fn current_application_version() -> Option<String> {
     read_file_version(&get_exe_path())
+}
+
+/// Call only at the start of a background worker. Windows applies the lower
+/// scheduling and I/O priority to this thread, not to the game or the process.
+pub fn lower_current_worker_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+}
+
+/// Diagnose the loader's reported failure without guessing which dependency
+/// failed or searching/loading any additional libraries.
+pub fn library_load_error(api: &str, error: &windows::core::Error, entry: &Path) -> String {
+    let hr = error.code().0 as u32;
+    let hint = match hr {
+        0x8007_007E | 0x8007_0485 if !entry.is_file() => {
+            " entry DLL no longer exists or cannot be reached; restore it from the original package."
+        }
+        0x8007_007E | 0x8007_0485 => {
+            " entry DLL exists. An indirect dependency may be absent; Windows did not name it. Check the Mod's original dependencies and installation layout."
+        }
+        0x8007_00C1 | 0x8007_00D8 => match pe_machine(entry) {
+            Some(machine) if cfg!(target_arch = "x86_64") && machine != 0x8664 => {
+                return format!(
+                    "{api} failed code=0x{hr:08X} message={} hint=Entry DLL machine 0x{machine:04X} is not x64. Use the x64 build from the original package.",
+                    error.message()
+                );
+            }
+            _ => {
+                " Invalid or incompatible binary image; verify the DLL and its dependencies match the host architecture and package."
+            }
+        },
+        0x8007_007F => {
+            " An import could not be resolved; check that the Mod and its native dependencies are compatible versions."
+        }
+        0x8007_045A => {
+            " The DLL or one of its dependencies failed initialization. Check the Mod's preceding diagnostics."
+        }
+        0x8007_36B1 => {
+            " Windows could not create the side-by-side activation context. Check the vendor's runtime prerequisites."
+        }
+        0x8007_0005 => {
+            " Windows denied access. Check that the original file is readable and allowed by system policy."
+        }
+        _ => "",
+    };
+    format!(
+        "{api} failed code=0x{hr:08X} message={}{}",
+        error.message(),
+        if hint.is_empty() {
+            String::new()
+        } else {
+            format!(" hint={}", hint.trim_start())
+        }
+    )
+}
+
+fn pe_machine(path: &Path) -> Option<u16> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos).ok()?;
+    if dos[..2] != *b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().ok()?) as u64;
+    if !(64..=1_048_576).contains(&offset) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut header = [0; 6];
+    file.read_exact(&mut header).ok()?;
+    (header[..4] == *b"PE\0\0").then(|| u16::from_le_bytes([header[4], header[5]]))
 }
 
 /// 将当前工作目录设置为 EXE 所在目录。

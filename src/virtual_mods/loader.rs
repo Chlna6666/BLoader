@@ -107,9 +107,24 @@ pub fn load(spec: &ModuleSpec, plugins_root: &Path, session: &Arc<Session>) -> R
     }
     let requested = wide(path.as_os_str());
     let handle = unsafe {
-        LoadLibraryExW(PCWSTR(requested.as_ptr()), None,
-            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-    }.map_err(|_| "LOAD_FAILED")?;
+        LoadLibraryExW(
+            PCWSTR(requested.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .map_err(|error| {
+        // Keep the existing IPC protocol and search policy; diagnostics stay local.
+        crate::platform::logging::scoped_warn_message(
+            "virtual-mods",
+            &format!(
+                "module={}: {}",
+                spec.identifier(),
+                utils::library_load_error("LoadLibraryExW", &error, &path)
+            ),
+        );
+        "LOAD_FAILED"
+    })?;
     let resolved = utils::get_module_path(handle.0 as usize);
     if resolved.as_os_str().is_empty() ||
         !paths_equal(&resolved, &path)
