@@ -1,5 +1,4 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,6 @@ const STABLE_WINDOW_DURATION: Duration = Duration::from_millis(750);
 const MIN_CLIENT_WIDTH: i32 = 64;
 const MIN_CLIENT_HEIGHT: i32 = 64;
 
-static OEP_RELEASED: AtomicBool = AtomicBool::new(false);
 static OEP_RELEASED_AT: OnceLock<Instant> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,8 +53,7 @@ pub struct ReadySnapshot {
 }
 
 pub fn mark_oep_released(source: &str) {
-    if !OEP_RELEASED.swap(true, Ordering::AcqRel) {
-        let _ = OEP_RELEASED_AT.set(Instant::now());
+    if OEP_RELEASED_AT.set(Instant::now()).is_ok() {
         logging::write_bootstrap_marker(&format!(
             "runtime-ready.oep-released source={source} graphics_hooks=disabled"
         ));
@@ -64,7 +61,7 @@ pub fn mark_oep_released(source: &str) {
 }
 
 pub fn is_oep_released() -> bool {
-    OEP_RELEASED.load(Ordering::Acquire)
+    OEP_RELEASED_AT.get().is_some()
 }
 
 pub fn wait_for(level: ReadyLevel, timeout: Duration) -> bool {

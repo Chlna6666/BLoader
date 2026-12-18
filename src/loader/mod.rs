@@ -68,7 +68,6 @@ struct ManifestBundle {
     manifest: ModManifest,
 }
 
-#[derive(Clone)]
 struct PreloadMod {
     id: String,
     name: String,
@@ -83,21 +82,28 @@ struct PreloadMod {
     notify_success: bool,
 }
 
-#[derive(Clone)]
+impl PreloadMod {
+    fn from_manifest(manifest: ModManifest, dll_path: PathBuf) -> Self {
+        Self {
+            id: manifest.id.unwrap_or_else(|| manifest.name.clone()),
+            name: manifest.name,
+            dependencies: manifest.bloader_dependencies,
+            version: manifest.version,
+            kind: manifest.mod_type,
+            dll_path,
+            log_aliases: manifest.log_aliases,
+            required: manifest.required,
+            verify_exports: manifest.verify_exports,
+            verify_modules: manifest.verify_modules,
+            notify_success: manifest.notify_success,
+        }
+    }
+}
+
 struct HotMod {
-    id: String,
-    name: String,
-    dependencies: Vec<String>,
-    version: Option<String>,
-    kind: String,
-    dll_path: PathBuf,
-    log_aliases: Vec<String>,
+    native: PreloadMod,
     inject_delay_ms: u64,
     ready_level: ReadyLevel,
-    required: bool,
-    verify_exports: Vec<String>,
-    verify_modules: Vec<String>,
-    notify_success: bool,
 }
 
 #[derive(Default)]
@@ -113,8 +119,7 @@ const MOD_TYPE_HOT_INJECT: &str = "hot-inject";
 const HOT_INJECT_DEFAULT_DELAY_MS: u64 = 15_000;
 const HOT_INJECT_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 
-static LOADED_DLL_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static NATIVE_LOAD_REPORTS: OnceLock<Mutex<Vec<NativeLoadReport>>> = OnceLock::new();
+static NATIVE_LOAD_REPORTS: OnceLock<Mutex<Option<Vec<NativeLoadReport>>>> = OnceLock::new();
 static NATIVE_PRELOAD_SUMMARY: OnceLock<NativePreloadSummary> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -153,6 +158,44 @@ struct NativeLoadReport {
     elapsed_ms: u128,
 }
 
+impl NativeLoadReport {
+    fn new(
+        name: String,
+        phase: &str,
+        expected: &Path,
+        required: bool,
+        notify_success: bool,
+    ) -> Self {
+        Self {
+            name,
+            phase: phase.into(),
+            required,
+            notify_success,
+            expected_path: expected.display().to_string(),
+            resolved_path: None,
+            loader_api: None,
+            module_handle: None,
+            state: NativeLoadState::Failed,
+            stage: String::new(),
+            detail: String::new(),
+            verified_exports: Vec::new(),
+            verified_modules: Vec::new(),
+            elapsed_ms: 0,
+        }
+    }
+
+    fn failed(mut self, stage: &str, detail: impl Into<String>) -> Self {
+        self.stage = stage.into();
+        self.detail = detail.into();
+        self
+    }
+
+    fn fail(mut self, stage: &str, detail: impl Into<String>, started: Instant) -> Self {
+        self.elapsed_ms = started.elapsed().as_millis();
+        self.failed(stage, detail)
+    }
+}
+
 const BLOADER_MANIFEST: &str = "bloader.json";
 
 fn packaged_manifest_path(package: &Path, shared: bool) -> Option<PathBuf> {
@@ -176,116 +219,15 @@ pub unsafe fn load_mod_preloads_before_oep(game_dir: &Path) -> NativePreloadSumm
         (bloader_mods_dir(game_dir), false),
         (game_dir.join("mods"), true),
     ] {
-        let Ok(entries) = fs::read_dir(&mods_dir) else { continue };
-        for entry in entries.flatten() {
-            let package_dir = entry.path();
-            if !package_dir.is_dir() {
-                continue;
-            }
-            let Some(manifest_path) = packaged_manifest_path(&package_dir, shared) else {
-                continue;
-            };
-        let text = match fs::read_to_string(&manifest_path) {
-            Ok(text) => text,
-            Err(error) => {
-                record_native_report(NativeLoadReport {
-                    name: package_display_name(&package_dir),
-                    phase: "mod_preload".to_string(),
-                    required: false,
-                    notify_success: false,
-                    expected_path: manifest_path.display().to_string(),
-                    resolved_path: None,
-                    loader_api: None,
-                    module_handle: None,
-                    state: NativeLoadState::Failed,
-                    stage: "manifest_read".to_string(),
-                    detail: error.to_string(),
-                    verified_exports: Vec::new(),
-                    verified_modules: Vec::new(),
-                    elapsed_ms: 0,
-                });
-                summary.failed += 1;
-                continue;
-            }
-        };
-
-        let manifest = match parse_manifest_json(&text) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                record_native_report(NativeLoadReport {
-                    name: package_display_name(&package_dir),
-                    phase: "mod_preload".to_string(),
-                    required: false,
-                    notify_success: false,
-                    expected_path: manifest_path.display().to_string(),
-                    resolved_path: None,
-                    loader_api: None,
-                    module_handle: None,
-                    state: NativeLoadState::Failed,
-                    stage: "manifest_parse".to_string(),
-                    detail: error.to_string(),
-                    verified_exports: Vec::new(),
-                    verified_modules: Vec::new(),
-                    elapsed_ms: 0,
-                });
-                summary.failed += 1;
-                continue;
-            }
-        };
-
-        if manifest.mod_type != MOD_TYPE_MOD_PRELOAD {
-            continue;
-        }
-
-        let Some(dll_path) = checked_mod_entry(&package_dir, &manifest.entry) else {
-            logging::write_bootstrap_marker(&format!(
-                "mod-preload ignored invalid or escaping entry package={} entry={}",
-                package_dir.display(), manifest.entry
-            ));
-            continue;
-        };
-        if is_reserved_runtime_dll(&dll_path) {
-            logging::write_bootstrap_marker(&format!(
-                "native-load skipped phase=dllmain reason=system_runtime_owned_by_host path={}",
-                dll_path.display()
-            ));
-            continue;
-        }
-
-        // 内置披风启用时抑制独立 Cosmetics.dll，避免 WinHTTP 钩子叠加。
-        let package_name = package_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if crate::cosmetics::should_suppress_native_mod(package_name)
-            || crate::cosmetics::should_suppress_native_mod(&manifest.name)
-        {
-            logging::write_bootstrap_marker(&format!(
-                "native-load skipped phase=dllmain reason=cosmetics_builtin_suppressed name={}",
-                manifest.name
-            ));
-            continue;
-        }
-
-        summary.discovered += 1;
-        let id = manifest.id.unwrap_or_else(|| manifest.name.clone());
-        let preload = PreloadMod {
-            id,
-            name: manifest.name,
-            dependencies: manifest.bloader_dependencies,
-            version: manifest.version,
-            kind: manifest.mod_type,
-            dll_path,
-            log_aliases: manifest.log_aliases,
-            required: manifest.required,
-            verify_exports: manifest.verify_exports,
-            verify_modules: manifest.verify_modules,
-            notify_success: manifest.notify_success,
-        };
-        let _ = diagnostics_identity(&preload);
-        native_preloads.push(preload);
-        }
+        let (failed, required_failed) = discover(&mods_dir, shared, true, |manifest, dll_path| {
+            let preload = PreloadMod::from_manifest(manifest, dll_path);
+            let _ = diagnostics_identity(&preload);
+            native_preloads.push(preload);
+        });
+        summary.failed += failed;
+        summary.required_failed += required_failed;
     }
+    summary.discovered = native_preloads.len();
 
     native_preloads.sort_by(|a, b| {
         a.name
@@ -371,7 +313,40 @@ fn is_reserved_runtime_dll(path: &Path) -> bool {
 
 /// Manifest entries cannot escape a single BLoader Mod package, including by
 /// ../ traversal, absolute paths, Win32 device prefixes, or directory links.
+#[cfg(test)]
 fn checked_mod_entry(package_dir: &Path, entry: &str) -> Option<PathBuf> {
+    let root = package_dir.parent()?.canonicalize().ok()?;
+    checked_entry_in_root(&root, package_dir, entry).ok()
+}
+
+#[derive(Debug)]
+enum EntryIssue {
+    Invalid,
+    Missing,
+    Inaccessible,
+}
+
+impl EntryIssue {
+    fn detail(&self) -> &'static str {
+        match self {
+            Self::Invalid => {
+                "expected a regular .dll inside this Mod directory; absolute paths, traversal and symlink escapes are forbidden"
+            }
+            Self::Missing => {
+                "the entry DLL named by the manifest was not found; restore it from this Mod's original package"
+            }
+            Self::Inaccessible => {
+                "cannot read the entry path; check local file access and the installation layout"
+            }
+        }
+    }
+}
+
+fn checked_entry_in_root(
+    root: &Path,
+    package_dir: &Path,
+    entry: &str,
+) -> Result<PathBuf, EntryIssue> {
     let relative = Path::new(entry);
     if entry.is_empty()
         || relative.is_absolute()
@@ -382,15 +357,25 @@ fn checked_mod_entry(package_dir: &Path, entry: &str) -> Option<PathBuf> {
             )
         })
     {
-        return None;
+        return Err(EntryIssue::Invalid);
     }
-    let root = package_dir.parent()?.canonicalize().ok()?;
-    let dir = package_dir.canonicalize().ok()?;
-    let dll = package_dir.join(relative).canonicalize().ok()?;
-    if !dir.starts_with(&root) || !dll.starts_with(&dir) || !is_dll_path(&dll) {
-        return None;
+    let dir = package_dir
+        .canonicalize()
+        .map_err(|_| EntryIssue::Inaccessible)?;
+    if !dir.starts_with(root) {
+        return Err(EntryIssue::Invalid);
     }
-    Some(dll)
+    let dll = package_dir.join(relative).canonicalize().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            EntryIssue::Missing
+        } else {
+            EntryIssue::Inaccessible
+        }
+    })?;
+    if !dll.starts_with(&dir) || !is_dll_path(&dll) {
+        return Err(EntryIssue::Invalid);
+    }
+    Ok(dll)
 }
 
 fn diagnostics_identity(preload: &PreloadMod) -> mod_diagnostics::ModIdentity {
@@ -405,14 +390,7 @@ fn diagnostics_identity(preload: &PreloadMod) -> mod_diagnostics::ModIdentity {
 }
 
 fn ready_mod_ids() -> HashSet<String> {
-    crate::platform::mod_diagnostics::all_mods()
-        .into_iter()
-        .filter(|identity| identity.state == "loaded")
-        .flat_map(|identity| [
-            identity.id.to_ascii_lowercase(),
-            identity.name.to_ascii_lowercase(),
-        ])
-        .collect()
+    mod_diagnostics::ready_ids()
 }
 
 fn dependency_not_ready<'a>(
@@ -428,30 +406,22 @@ fn dependency_not_ready<'a>(
 fn plan_preload_mods(mods: &[PreloadMod], ready: &HashSet<String>) -> registry::LoadPlan {
     let nodes = mods.iter()
         .map(|item| registry::ModNode {
-            id: item.id.clone(),
-            dependencies: item.dependencies.clone(),
+            id: &item.id,
+            dependencies: &item.dependencies,
         })
         .collect::<Vec<_>>();
     registry::plan_mods(&nodes, ready)
 }
 
 fn record_dependency_failure(preload: &PreloadMod, phase: &str, reason: String) {
-    let report = NativeLoadReport {
-        name: preload.name.clone(),
-        phase: phase.to_string(),
-        required: preload.required,
-        notify_success: false,
-        expected_path: preload.dll_path.display().to_string(),
-        resolved_path: None,
-        loader_api: None,
-        module_handle: None,
-        state: NativeLoadState::Failed,
-        stage: "dependency_graph".to_string(),
-        detail: reason,
-        verified_exports: Vec::new(),
-        verified_modules: Vec::new(),
-        elapsed_ms: 0,
-    };
+    let report = NativeLoadReport::new(
+        preload.name.clone(),
+        phase,
+        &preload.dll_path,
+        preload.required,
+        false,
+    )
+    .failed("dependency_graph", reason);
     logging::scoped_error_message(
         "native-loader",
         &format!(
@@ -500,104 +470,44 @@ unsafe fn load_and_verify_native(
 ) -> NativeLoadReport {
     let started = Instant::now();
     let expected_path = canonical_or_original(&preload.dll_path);
-    let expected_text = expected_path.display().to_string();
-
+    let mut report = NativeLoadReport::new(
+        preload.name.clone(),
+        phase,
+        &expected_path,
+        preload.required,
+        preload.notify_success,
+    );
     if !is_dll_path(&expected_path) {
-        return NativeLoadReport {
-            name: preload.name.clone(),
-            phase: phase.to_string(),
-            required: preload.required,
-            notify_success: preload.notify_success,
-            expected_path: expected_text,
-            resolved_path: None,
-            loader_api: None,
-            module_handle: None,
-            state: NativeLoadState::Failed,
-            stage: "entry_validation".to_string(),
-            detail: "DLL entry does not exist, is not a file, or does not end with .dll".to_string(),
-            verified_exports: Vec::new(),
-            verified_modules: Vec::new(),
-            elapsed_ms: started.elapsed().as_millis(),
-        };
-    }
-
-    let key = dll_key(&expected_path);
-    if LOADED_DLL_KEYS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .contains(&key)
-    {
-        return NativeLoadReport {
-            name: preload.name.clone(),
-            phase: phase.to_string(),
-            required: preload.required,
-            notify_success: preload.notify_success,
-            expected_path: expected_text.clone(),
-            resolved_path: Some(expected_text),
-            loader_api: None,
-            module_handle: None,
-            state: NativeLoadState::AlreadyVerified,
-            stage: "deduplicated".to_string(),
-            detail: "the exact DLL path was already loaded and verified by BLoader".to_string(),
-            verified_exports: preload.verify_exports.clone(),
-            verified_modules: preload.verify_modules.clone(),
-            elapsed_ms: started.elapsed().as_millis(),
-        };
+        return report.fail(
+            "entry_validation",
+            "DLL entry does not exist, is not a file, or does not end with .dll",
+            started,
+        );
     }
 
     logging::write_bootstrap_marker(&format!(
-        "native-load begin phase={} name={} required={} path={}",
-        phase,
+        "native-load begin phase={phase} name={} required={} path={}",
         preload.name,
         preload.required,
         expected_path.display(),
     ));
-
-    let preexisting = module_by_base_name(&expected_path).map(|module| {
-        let path = canonical_or_original(&crate::platform::utils::get_module_path(module.0 as usize));
-        (module, path)
-    });
-
-    if let Some((module, loaded_path)) = &preexisting {
-        if !paths_equivalent(&expected_path, loaded_path) {
-            return NativeLoadReport {
-                name: preload.name.clone(),
-                phase: phase.to_string(),
-                required: preload.required,
-                notify_success: preload.notify_success,
-                expected_path: expected_text,
-                resolved_path: Some(loaded_path.display().to_string()),
-                loader_api: Some("GetModuleHandleW".to_string()),
-                module_handle: Some(format!("0x{:X}", module.0 as usize)),
-                state: NativeLoadState::Failed,
-                stage: "preexisting_module_collision".to_string(),
-                detail: "a different DLL with the same base name was already loaded before BLoader; the requested proxy cannot become the active runtime".to_string(),
-                verified_exports: Vec::new(),
-                verified_modules: Vec::new(),
-                elapsed_ms: started.elapsed().as_millis(),
-            };
-        }
-    }
-
-    let (module, loader_api, already_loaded) = if let Some((module, _)) = preexisting {
-        (module, "GetModuleHandleW", true)
+    let preferred_api = if prefer_load_library_a {
+        "LoadLibraryA"
+    } else {
+        "LoadLibraryW"
+    };
+    let preexisting = module_by_base_name(&expected_path);
+    let (module, loader_api) = if let Some(module) = preexisting {
+        (module, "GetModuleHandleW")
     } else {
         let identity = diagnostics_identity(preload);
         mod_diagnostics::mark_loading(&identity, phase);
-        let load_result = {
+        let load = {
             let _scope = mod_diagnostics::enter_scope(&identity, format!("LoadLibrary:{phase}"));
             mod_diagnostics::record_lifecycle(
                 &identity,
                 "native_entry_call",
-                &format!(
-                    "phase={phase} api_preference={}",
-                    if prefer_load_library_a {
-                        "LoadLibraryA"
-                    } else {
-                        "LoadLibraryW"
-                    }
-                ),
+                &format!("phase={phase} api_preference={preferred_api}"),
             );
             unsafe {
                 native_stdio::capture_library_load(&identity, phase, || {
@@ -606,181 +516,106 @@ unsafe fn load_and_verify_native(
             }
         };
         // Preserve the newly loaded Runtime's own exception filter.
-        match load_result {
-            Ok((module, loader_api)) => (module, loader_api, false),
-            Err(detail) => {
-                return NativeLoadReport {
-                    name: preload.name.clone(),
-                    phase: phase.to_string(),
-                    required: preload.required,
-                    notify_success: preload.notify_success,
-                    expected_path: expected_text,
-                    resolved_path: None,
-                    loader_api: Some(if prefer_load_library_a {
-                        "LoadLibraryA".to_string()
-                    } else {
-                        "LoadLibraryW".to_string()
-                    }),
-                    module_handle: None,
-                    state: NativeLoadState::Failed,
-                    stage: "load_library".to_string(),
-                    detail,
-                    verified_exports: Vec::new(),
-                    verified_modules: Vec::new(),
-                    elapsed_ms: started.elapsed().as_millis(),
-                };
+        match load {
+            Ok(result) => result,
+            Err((api, detail)) => {
+                report.loader_api = Some(api.into());
+                return report.fail("load_library", detail, started);
             }
         }
     };
 
-    let resolved_path = crate::platform::utils::get_module_path(module.0 as usize);
-    if resolved_path.as_os_str().is_empty() {
-        return NativeLoadReport {
-            name: preload.name.clone(),
-            phase: phase.to_string(),
-            required: preload.required,
-            notify_success: preload.notify_success,
-            expected_path: expected_text,
-            resolved_path: None,
-            loader_api: Some(loader_api.to_string()),
-            module_handle: Some(format!("0x{:X}", module.0 as usize)),
-            state: NativeLoadState::Failed,
-            stage: "module_path_query".to_string(),
-            detail: "LoadLibrary returned a module handle but GetModuleFileNameW could not resolve it"
-                .to_string(),
-            verified_exports: Vec::new(),
-            verified_modules: Vec::new(),
-            elapsed_ms: started.elapsed().as_millis(),
-        };
+    report.loader_api = Some(loader_api.into());
+    report.module_handle = Some(format!("0x{:X}", module.0 as usize));
+    let loaded_path = crate::platform::utils::get_module_path(module.0 as usize);
+    if loaded_path.as_os_str().is_empty() {
+        return report.fail(
+            "module_path_query",
+            "LoadLibrary returned a module handle but GetModuleFileNameW could not resolve it",
+            started,
+        );
     }
-
-    let resolved_path = canonical_or_original(&resolved_path);
+    let resolved_path = canonical_or_original(&loaded_path);
+    report.resolved_path = Some(resolved_path.display().to_string());
     if !paths_equivalent(&expected_path, &resolved_path) {
-        return NativeLoadReport {
-            name: preload.name.clone(),
-            phase: phase.to_string(),
-            required: preload.required,
-            notify_success: preload.notify_success,
-            expected_path: expected_text,
-            resolved_path: Some(resolved_path.display().to_string()),
-            loader_api: Some(loader_api.to_string()),
-            module_handle: Some(format!("0x{:X}", module.0 as usize)),
-            state: NativeLoadState::Failed,
-            stage: "module_path_verification".to_string(),
-            detail: "LoadLibrary returned a different module path; probable same-name module collision"
-                .to_string(),
-            verified_exports: Vec::new(),
-            verified_modules: Vec::new(),
-            elapsed_ms: started.elapsed().as_millis(),
+        let (stage, detail) = if preexisting.is_some() {
+            (
+                "preexisting_module_collision",
+                "a different DLL with the same base name was already loaded before BLoader; the requested proxy cannot become the active runtime",
+            )
+        } else {
+            (
+                "module_path_verification",
+                "LoadLibrary returned a different module path; probable same-name module collision",
+            )
         };
+        return report.fail(stage, detail, started);
     }
 
-    let mut verified_exports = Vec::new();
+    // A loaded file is not a proof of the requested verification contract.
+    // Another descriptor can specify more exports or a module that is absent.
     for export in &preload.verify_exports {
-        let Ok(export_name) = CString::new(export.as_bytes()) else {
-            return failed_verification_report(
-                preload,
-                phase,
-                &expected_path,
-                &resolved_path,
-                module,
-                loader_api,
+        let Ok(name) = CString::new(export.as_bytes()) else {
+            return report.fail(
                 "export_verification",
                 format!("export name contains an embedded NUL: {export}"),
-                verified_exports,
-                Vec::new(),
                 started,
             );
         };
-        if unsafe { GetProcAddress(module, PCSTR(export_name.as_ptr().cast())) }.is_none() {
-            return failed_verification_report(
-                preload,
-                phase,
-                &expected_path,
-                &resolved_path,
-                module,
-                loader_api,
+        if unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }.is_none() {
+            return report.fail(
                 "export_verification",
                 format!("required export is missing: {export}"),
-                verified_exports,
-                Vec::new(),
                 started,
             );
         }
-        verified_exports.push(export.clone());
+        report.verified_exports.push(export.clone());
     }
 
-    let mut verified_modules = Vec::new();
     for module_name in &preload.verify_modules {
         let wide = wide_null(std::ffi::OsStr::new(module_name.as_str()));
-        let dependency = unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) };
-        let Ok(dependency) = dependency else {
-            return failed_verification_report(
-                preload,
-                phase,
-                &expected_path,
-                &resolved_path,
-                module,
-                loader_api,
+        let Ok(dependency) = (unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) }) else {
+            return report.fail(
                 "dependency_verification",
                 format!("required module is not loaded: {module_name}"),
-                verified_exports,
-                verified_modules,
                 started,
             );
         };
         let dependency_path = crate::platform::utils::get_module_path(dependency.0 as usize);
-        verified_modules.push(format!("{}={}", module_name, dependency_path.display()));
+        report
+            .verified_modules
+            .push(format!("{module_name}={}", dependency_path.display()));
     }
 
-    LOADED_DLL_KEYS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(key);
-
-    NativeLoadReport {
-        name: preload.name.clone(),
-        phase: phase.to_string(),
-        required: preload.required,
-        notify_success: preload.notify_success,
-        expected_path: expected_path.display().to_string(),
-        resolved_path: Some(resolved_path.display().to_string()),
-        loader_api: Some(loader_api.to_string()),
-        module_handle: Some(format!("0x{:X}", module.0 as usize)),
-        state: if already_loaded {
-            NativeLoadState::AlreadyVerified
-        } else {
-            NativeLoadState::Verified
-        },
-        stage: if already_loaded {
-            "already_loaded_verified".to_string()
-        } else {
-            "verified".to_string()
-        },
-        detail: "DllMain returned successfully; module path, exports, and dependency modules were verified"
-            .to_string(),
-        verified_exports,
-        verified_modules,
-        elapsed_ms: started.elapsed().as_millis(),
-    }
+    (report.state, report.stage) = if preexisting.is_some() {
+        (
+            NativeLoadState::AlreadyVerified,
+            "already_loaded_verified".into(),
+        )
+    } else {
+        (NativeLoadState::Verified, "verified".into())
+    };
+    report.detail =
+        "DllMain returned successfully; module path, exports, and dependency modules were verified"
+            .into();
+    report.elapsed_ms = started.elapsed().as_millis();
+    report
 }
 
 unsafe fn load_native_library(
     path: &Path,
     prefer_load_library_a: bool,
-) -> Result<(HMODULE, &'static str), String> {
+) -> Result<(HMODULE, &'static str), (&'static str, String)> {
     let path_text = path.to_string_lossy();
     if prefer_load_library_a && path_text.is_ascii() {
         let path_ansi = CString::new(path_text.as_bytes())
-            .map_err(|_| "path contains an embedded NUL".to_string())?;
+            .map_err(|_| ("LoadLibraryA", "path contains an embedded NUL".to_string()))?;
         return unsafe { LoadLibraryA(PCSTR(path_ansi.as_ptr().cast())) }
             .map(|module| (module, "LoadLibraryA"))
             .map_err(|error| {
-                format!(
-                    "LoadLibraryA failed code=0x{:08X} message={}",
-                    error.code().0 as u32,
-                    error.message()
+                (
+                    "LoadLibraryA",
+                    crate::platform::utils::library_load_error("LoadLibraryA", &error, path),
                 )
             });
     }
@@ -795,43 +630,11 @@ unsafe fn load_native_library(
     unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
         .map(|module| (module, "LoadLibraryW"))
         .map_err(|error| {
-            format!(
-                "LoadLibraryW failed code=0x{:08X} message={}",
-                error.code().0 as u32,
-                error.message()
+            (
+                "LoadLibraryW",
+                crate::platform::utils::library_load_error("LoadLibraryW", &error, path),
             )
         })
-}
-
-fn failed_verification_report(
-    preload: &PreloadMod,
-    phase: &str,
-    expected_path: &Path,
-    resolved_path: &Path,
-    module: HMODULE,
-    loader_api: &str,
-    stage: &str,
-    detail: String,
-    verified_exports: Vec<String>,
-    verified_modules: Vec<String>,
-    started: Instant,
-) -> NativeLoadReport {
-    NativeLoadReport {
-        name: preload.name.clone(),
-        phase: phase.to_string(),
-        required: preload.required,
-        notify_success: preload.notify_success,
-        expected_path: expected_path.display().to_string(),
-        resolved_path: Some(resolved_path.display().to_string()),
-        loader_api: Some(loader_api.to_string()),
-        module_handle: Some(format!("0x{:X}", module.0 as usize)),
-        state: NativeLoadState::Failed,
-        stage: stage.to_string(),
-        detail,
-        verified_exports,
-        verified_modules,
-        elapsed_ms: started.elapsed().as_millis(),
-    }
 }
 
 fn module_by_base_name(path: &Path) -> Option<HMODULE> {
@@ -859,7 +662,7 @@ fn canonical_or_original(path: &Path) -> PathBuf {
 }
 
 fn paths_equivalent(left: &Path, right: &Path) -> bool {
-    dll_key(left) == dll_key(right)
+    left == right || dll_key(left) == dll_key(right)
 }
 
 fn record_native_report(report: NativeLoadReport) {
@@ -880,24 +683,36 @@ fn record_native_report(report: NativeLoadReport) {
         report.resolved_path.as_deref().unwrap_or("none"),
         report.detail,
     ));
-    NATIVE_LOAD_REPORTS
-        .get_or_init(|| Mutex::new(Vec::new()))
+    if let Some(reports) = NATIVE_LOAD_REPORTS
+        .get_or_init(|| Mutex::new(Some(Vec::new())))
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .push(report);
+        .as_mut()
+    {
+        // Once startup notifications are prepared, all later results keep
+        // their logs/diagnostics but do not retain a duplicate report.
+        reports.push(report);
+    }
 }
 
-pub fn publish_native_preload_reports() -> NativePreloadSummary {
+pub fn publish_native_preload_reports() -> (NativePreloadSummary, Option<String>, Option<String>) {
     let summary = NATIVE_PRELOAD_SUMMARY.get().copied().unwrap_or_default();
     let reports = NATIVE_LOAD_REPORTS
-        .get_or_init(|| Mutex::new(Vec::new()))
+        .get_or_init(|| Mutex::new(Some(Vec::new())))
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .clone();
+        .take()
+        .unwrap_or_default();
 
+    let debug = logging::debug_enabled();
     for report in &reports {
+        let failed = matches!(report.state, NativeLoadState::Failed);
+        if !failed && !debug {
+            continue;
+        }
+        let status = if failed { "LOAD_FAILURE" } else { "LOAD_SUCCESS" };
         let message = format!(
-            "state={:?} stage={} name={} required={} api={} handle={} expected={} resolved={} exports=[{}] modules=[{}] elapsed={}ms detail={}",
+            "{status} | state={:?} stage={} name={} required={} api={} handle={} expected={} resolved={} exports=[{}] modules=[{}] elapsed={} ms detail={}",
             report.state,
             report.stage,
             report.name,
@@ -911,22 +726,17 @@ pub fn publish_native_preload_reports() -> NativePreloadSummary {
             report.elapsed_ms,
             report.detail,
         );
-        match report.state {
-            NativeLoadState::Verified | NativeLoadState::AlreadyVerified => {
-                logging::scoped_info_message("native-loader", "LOAD_SUCCESS");
-                logging::scoped_info_message("native-loader", &message);
-            }
-            NativeLoadState::Failed => {
-                logging::scoped_error_message("native-loader", "LOAD_FAILURE");
-                logging::scoped_error_message("native-loader", &message);
-            }
+        if failed {
+            logging::scoped_error_message("native-loader", &message);
+        } else {
+            logging::scoped_debug_message("native-loader", &message);
         }
     }
 
     logging::scoped_info_message(
         "native-loader",
         &format!(
-            "SUMMARY | discovered={} attempted={} verified={} failed={} required_failed={}",
+            "Startup preloads | discovered={} | attempted={} | verified={} | failed={} | required_failed={}",
             summary.discovered,
             summary.attempted,
             summary.verified,
@@ -934,19 +744,19 @@ pub fn publish_native_preload_reports() -> NativePreloadSummary {
             summary.required_failed,
         ),
     );
-    summary
+    (
+        summary,
+        required_native_failure_message(&reports),
+        native_success_notification_message(&reports),
+    )
 }
 
-pub fn required_native_failure_message() -> Option<String> {
-    let reports = NATIVE_LOAD_REPORTS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let failures: Vec<_> = reports
+fn required_native_failure_message(reports: &[NativeLoadReport]) -> Option<String> {
+    let mut failures = reports
         .iter()
         .filter(|report| report.required && matches!(report.state, NativeLoadState::Failed))
-        .collect();
-    if failures.is_empty() {
+        .peekable();
+    if failures.peek().is_none() {
         return None;
     }
 
@@ -955,7 +765,7 @@ pub fn required_native_failure_message() -> Option<String> {
         "The game may continue, but the requested runtime/mod functionality is not active.".to_string(),
         String::new(),
     ];
-    for report in failures.iter().take(8) {
+    for report in failures.take(8) {
         lines.push(format!(
             "- {}: {} ({})",
             report.name, report.detail, report.stage
@@ -968,12 +778,8 @@ pub fn required_native_failure_message() -> Option<String> {
     Some(lines.join("\n"))
 }
 
-pub fn native_success_notification_message() -> Option<String> {
-    let reports = NATIVE_LOAD_REPORTS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let successes: Vec<_> = reports
+fn native_success_notification_message(reports: &[NativeLoadReport]) -> Option<String> {
+    let mut successes = reports
         .iter()
         .filter(|report| {
             report.notify_success
@@ -982,13 +788,13 @@ pub fn native_success_notification_message() -> Option<String> {
                     NativeLoadState::Verified | NativeLoadState::AlreadyVerified
                 )
         })
-        .collect();
-    if successes.is_empty() {
+        .peekable();
+    if successes.peek().is_none() {
         return None;
     }
 
     let mut lines = vec!["Native module loading verified successfully:".to_string(), String::new()];
-    for report in successes.iter().take(8) {
+    for report in successes.take(8) {
         lines.push(format!(
             "- {}: {} | {}",
             report.name,
@@ -1003,17 +809,22 @@ pub fn native_success_notification_message() -> Option<String> {
 /// The separate mod-preload phase has already run on the gated startup thread.
 pub unsafe fn load_mods(game_dir: &Path) {
     let mods_dir = ensure_mods_dir(game_dir);
-    let mut discovered = discover_mods(&mods_dir, false);
-    discovered.hot.extend(discover_mods(&game_dir.join("mods"), true).hot);
-    if discovered.hot.is_empty() {
-        // Absence of BLoader-owned mod-native entries says nothing about
-        // PreLoader/LeviLamina, whose manifests and lifecycle are delegated.
-        // This routine is an internal scheduler detail, not a user-facing
-        // "no mods installed" result.
-        logging::debug_message("No additional BLoader-owned post-OEP mods; external loader modules are not counted.");
-        return;
+    let shared_dir = game_dir.join("mods");
+    // Only mod-preload discovery is required to block the original entry
+    // point. The ready-worker may inspect post-OEP descriptors immediately,
+    // but no ordinary DLL is loaded until its existing readiness gate opens.
+    if let Err(error) = thread::Builder::new()
+        .name("bloader-hot-mod-loader".to_string())
+        .spawn(move || {
+            let mut discovered = discover_mods(&mods_dir, false);
+            discovered.hot.extend(discover_mods(&shared_dir, true).hot);
+            load_ready_mods(discovered.hot);
+        })
+    {
+        logging::scoped_error_message("native-loader", &format!(
+            "Failed to start the post-OEP Mod discovery worker: {error}",
+        ));
     }
-    spawn_hot_mod_loader(discovered.hot);
 }
 
 fn bloader_mods_dir(game_dir: &Path) -> PathBuf {
@@ -1035,158 +846,208 @@ fn ensure_mods_dir(game_dir: &Path) -> PathBuf {
     mods_dir
 }
 
-fn discover_mods(mods_dir: &Path, shared: bool) -> DiscoveredMods {
-    let mut discovered = DiscoveredMods::default();
-    let entries: Vec<_> = fs::read_dir(mods_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .collect();
-
-    for entry in entries {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            discover_packaged_mod(&entry_path, shared, &mut discovered);
+/// Shared discovery policy. The two phases still rescan the directory so
+/// changes published by a loader before OEP are visible after OEP.
+fn discover(
+    mods_dir: &Path,
+    shared: bool,
+    premain: bool,
+    mut accept: impl FnMut(ModManifest, PathBuf),
+) -> (usize, usize) {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return (0, 0);
+    };
+    let root = mods_dir.canonicalize().ok();
+    let (mut failures, mut required_failures) = (0, 0);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Win32 directory entries already carry the file type. Resolve
+        // reparse/unknown types as the old is_dir check did.
+        let is_dir = match entry.file_type() {
+            Ok(ty) if ty.is_dir() => true,
+            Ok(ty) if ty.is_file() => false,
+            _ => path.is_dir(),
+        };
+        if !is_dir {
+            if !premain && !shared && is_dll_path(&path) {
+                logging::scoped_warn_message(
+                    "native-loader",
+                    &format!(
+                        "SKIP_UNMANIFESTED_DLL | path={} | explicit BLoader manifest required; files unchanged",
+                        path.display()
+                    ),
+                );
+            }
             continue;
         }
-        if !shared && entry_path.is_file() && is_dll_path(&entry_path) {
-            // Without a manifest there is no reliable identity, owner, phase
-            // or dependency graph. Startup must never move a bare DLL or
-            // synthesize a manifest on the user's behalf.
+        let Some(descriptor) = packaged_manifest_path(&path, shared) else {
+            continue;
+        };
+        let manifest = match fs::read_to_string(&descriptor) {
+            Ok(text) => {
+                parse_manifest_json(&text).map_err(|e| ("manifest_parse", "parse", e.to_string()))
+            }
+            Err(e) => Err(("manifest_read", "open", e.to_string())),
+        };
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err((stage, verb, error)) => {
+                failures += 1;
+                if premain {
+                    record_native_report(
+                        NativeLoadReport::new(
+                            package_display_name(&path),
+                            "mod_preload",
+                            &descriptor,
+                            false,
+                            false,
+                        )
+                        .failed(stage, error),
+                    );
+                } else {
+                    logging::warn_message(&format!(
+                        "Failed to {verb} manifest: {}",
+                        descriptor.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        let mod_type = manifest.mod_type.as_str();
+        if premain && mod_type != MOD_TYPE_MOD_PRELOAD {
+            continue;
+        }
+        if !matches!(
+            mod_type,
+            MOD_TYPE_MOD_PRELOAD | MOD_TYPE_MOD_NATIVE | MOD_TYPE_HOT_NATIVE | MOD_TYPE_HOT_INJECT
+        ) {
+            let detail = format!(
+                "SKIP_FOREIGN_MOD_TYPE | name={} type={mod_type} | BLoader types=mod-preload|mod-native|hot-native|hot-inject",
+                manifest.name
+            );
+            if shared {
+                logging::scoped_debug_message("native-loader", &detail);
+            } else {
+                logging::scoped_warn_message("native-loader", &detail);
+            }
+            continue;
+        }
+        let dll = match root
+            .as_ref()
+            .ok_or(EntryIssue::Inaccessible)
+            .and_then(|root| checked_entry_in_root(root, &path, &manifest.entry))
+        {
+            Ok(dll) => dll,
+            Err(issue) => {
+                let detail = issue.detail();
+                if premain {
+                    // A successfully parsed preload manifest can authoritatively
+                    // report its requested entry (unlike an indirect import).
+                    let report = NativeLoadReport::new(
+                        manifest.name.clone(),
+                        "mod_preload",
+                        &path,
+                        manifest.required,
+                        false,
+                    )
+                    .failed(
+                        "entry_validation",
+                        format!("entry={} | {detail}", manifest.entry),
+                    );
+                    record_native_report(report);
+                    failures += 1;
+                    required_failures += usize::from(manifest.required);
+                } else {
+                    logging::scoped_error_message(
+                        "native-loader",
+                        &format!(
+                            "SKIP_INVALID_MOD_ENTRY | name={} entry={} | {detail}",
+                            manifest.name, manifest.entry
+                        ),
+                    );
+                }
+                continue;
+            }
+        };
+        if is_reserved_runtime_dll(&dll) {
+            if premain {
+                logging::write_bootstrap_marker(&format!(
+                    "native-load skipped phase=dllmain reason=system_runtime_owned_by_host path={}",
+                    dll.display()
+                ));
+            } else {
+                logging::scoped_info_message(
+                    "native-loader",
+                    &format!(
+                        "SKIP_RESERVED_RUNTIME | BLoader does not load system runtime DLLs | path={}",
+                        dll.display()
+                    ),
+                );
+            }
+            continue;
+        }
+        let package_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if [package_name, &manifest.name]
+            .into_iter()
+            .any(crate::cosmetics::should_suppress_native_mod)
+        {
+            if premain {
+                logging::write_bootstrap_marker(&format!(
+                    "native-load skipped phase=dllmain reason=cosmetics_builtin_suppressed name={}",
+                    manifest.name
+                ));
+            } else {
+                logging::scoped_info_message(
+                    "native-loader",
+                    &format!(
+                        "SKIP_COSMETICS_BUILTIN | built-in cosmetics owns the WinHTTP overlay | name={}",
+                        manifest.name
+                    ),
+                );
+            }
+            continue;
+        }
+        // Preloads are checked above for diagnostics but not scheduled post-OEP.
+        if premain || mod_type != MOD_TYPE_MOD_PRELOAD {
+            accept(manifest, dll);
+        }
+    }
+    (failures, required_failures)
+}
+
+fn discover_mods(mods_dir: &Path, shared: bool) -> DiscoveredMods {
+    let mut discovered = DiscoveredMods::default();
+    discover(mods_dir, shared, false, |manifest, dll| {
+        let (ready_level, delay) = if manifest.mod_type == MOD_TYPE_MOD_NATIVE {
+            (ReadyLevel::Process, 0)
+        } else {
+            (
+                resolve_hot_ready_level(&manifest),
+                manifest
+                    .inject_delay_ms
+                    .unwrap_or(HOT_INJECT_DEFAULT_DELAY_MS),
+            )
+        };
+        if let Some(frames) = manifest.inject_min_frames {
             logging::scoped_warn_message(
-                "native-loader",
+                "runtime-ready",
                 &format!(
-                    "SKIP_UNMANIFESTED_DLL | path={} | explicit BLoader manifest required; files unchanged",
-                    entry_path.display()
+                    "mod={} ignored inject_min_frames={frames} readiness={} graphics_hooks=disabled",
+                    manifest.name,
+                    ready_level.as_str()
                 ),
             );
         }
-    }
-    discovered
-}
-
-fn discover_packaged_mod(entry_path: &Path, shared: bool, discovered: &mut DiscoveredMods) {
-    let Some(manifest_path) = packaged_manifest_path(entry_path, shared) else {
-        return;
-    };
-
-    let Ok(text) = fs::read_to_string(&manifest_path) else {
-        logging::warn_message(&format!(
-            "Failed to open manifest: {}",
-            manifest_path.display()
-        ));
-        return;
-    };
-
-    let Ok(manifest) = parse_manifest_json(&text) else {
-        logging::warn_message(&format!(
-            "Failed to parse manifest: {}",
-            manifest_path.display()
-        ));
-        return;
-    };
-
-    let mod_type = manifest.mod_type.as_str();
-    if !matches!(
-        mod_type,
-        MOD_TYPE_MOD_PRELOAD | MOD_TYPE_MOD_NATIVE | MOD_TYPE_HOT_NATIVE | MOD_TYPE_HOT_INJECT
-    ) {
-        // PreLoader and LeviLamina are the sole owners of preload-native and
-        // native respectively; do not retry their DLLs even after failure.
-        let detail = format!(
-            "SKIP_FOREIGN_MOD_TYPE | name={} type={} | BLoader types=mod-preload|mod-native|hot-native|hot-inject",
-            manifest.name, mod_type
-        );
-        // Foreign descriptors in shared mods are expected, not failures.
-        if shared {
-            logging::scoped_debug_message("native-loader", &detail);
-        } else {
-            logging::scoped_warn_message("native-loader", &detail);
-        }
-        return;
-    }
-
-    let Some(dll_path) = checked_mod_entry(entry_path, &manifest.entry) else {
-        logging::scoped_error_message(
-            "native-loader",
-            &format!(
-                "SKIP_INVALID_MOD_ENTRY | name={} entry={} | absolute paths, traversal, and symlink escapes are forbidden",
-                manifest.name, manifest.entry,
-            ),
-        );
-        return;
-    };
-    if is_reserved_runtime_dll(&dll_path) {
-        logging::scoped_info_message(
-            "native-loader",
-            &format!(
-                "SKIP_RESERVED_RUNTIME | BLoader does not load system runtime DLLs | path={}",
-                dll_path.display()
-            ),
-        );
-        return;
-    }
-
-    // 内置披风启用时抑制独立 Cosmetics.dll（preload/hot 两条路径都覆盖）。
-    let package_name = entry_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if crate::cosmetics::should_suppress_native_mod(package_name)
-        || crate::cosmetics::should_suppress_native_mod(&manifest.name)
-    {
-        logging::scoped_info_message(
-            "native-loader",
-            &format!(
-                "SKIP_COSMETICS_BUILTIN | built-in cosmetics owns the WinHTTP overlay | name={}",
-                manifest.name
-            ),
-        );
-        return;
-    }
-
-    let id = manifest.id.clone().unwrap_or_else(|| manifest.name.clone());
-    let kind = manifest.mod_type.clone();
-
-    // The mod-preload manifest was handled during prepare_premain_preloads
-    // (before Minecraft OEP) and must never be loaded a second time here.
-    if manifest.mod_type == MOD_TYPE_MOD_PRELOAD {
-        return;
-    }
-
-    let (ready_level, delay_ms) = if manifest.mod_type == MOD_TYPE_MOD_NATIVE {
-        (ReadyLevel::Process, 0)
-    } else {
-        (resolve_hot_ready_level(&manifest),
-         manifest.inject_delay_ms.unwrap_or(HOT_INJECT_DEFAULT_DELAY_MS))
-    };
-    if let Some(frames) = manifest.inject_min_frames {
-        logging::scoped_warn_message(
-            "runtime-ready",
-            &format!(
-                "mod={} ignored inject_min_frames={} readiness={} graphics_hooks=disabled",
-                manifest.name,
-                frames,
-                ready_level.as_str(),
-            ),
-        );
-    }
-    discovered.hot.push(HotMod {
-        id,
-        name: manifest.name,
-        dependencies: manifest.bloader_dependencies,
-        version: manifest.version,
-        kind,
-        dll_path,
-        log_aliases: manifest.log_aliases,
-        inject_delay_ms: delay_ms,
-        ready_level,
-        required: manifest.required,
-        verify_exports: manifest.verify_exports,
-        verify_modules: manifest.verify_modules,
-        notify_success: manifest.notify_success,
+        discovered.hot.push(HotMod {
+            native: PreloadMod::from_manifest(manifest, dll),
+            inject_delay_ms: delay,
+            ready_level,
+        });
     });
+    discovered
 }
 
 fn resolve_hot_ready_level(manifest: &ModManifest) -> ReadyLevel {
@@ -1223,98 +1084,90 @@ fn parse_manifest_json(text: &str) -> Result<ModManifest, serde_json::Error> {
     }
 }
 
-fn hot_as_native(hot: &HotMod) -> PreloadMod {
-    PreloadMod {
-        id: hot.id.clone(),
-        name: hot.name.clone(),
-        dependencies: hot.dependencies.clone(),
-        version: hot.version.clone(),
-        kind: hot.kind.clone(),
-        dll_path: hot.dll_path.clone(),
-        log_aliases: hot.log_aliases.clone(),
-        required: hot.required,
-        verify_exports: hot.verify_exports.clone(),
-        verify_modules: hot.verify_modules.clone(),
-        notify_success: hot.notify_success,
-    }
-}
-
-fn spawn_hot_mod_loader(mut hot_mods: Vec<HotMod>) {
+fn load_ready_mods(mut hot_mods: Vec<HotMod>) {
     if hot_mods.is_empty() {
+        logging::debug_message("No additional BLoader-owned post-OEP mods; external loader modules are not counted.");
         return;
     }
-    let _ = thread::Builder::new()
-        .name("bloader-hot-mod-loader".to_string())
-        .spawn(move || {
-            hot_mods.sort_by(|a, b| {
-                a.inject_delay_ms
-                    .cmp(&b.inject_delay_ms)
-                    .then_with(|| a.ready_level.cmp(&b.ready_level))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            let mut ready = ready_mod_ids();
-            let nodes = hot_mods.iter().map(|item| registry::ModNode {
-                id: item.id.clone(),
-                dependencies: item.dependencies.clone(),
-            }).collect::<Vec<_>>();
-            let plan = registry::plan_mods(&nodes, &ready);
-            logging::scoped_info_message(
-                "runtime-ready",
-                &format!("hot Mod queue={} dependency_ordered=true", hot_mods.len()),
+    hot_mods.sort_by(|a, b| {
+        a.inject_delay_ms
+            .cmp(&b.inject_delay_ms)
+            .then_with(|| a.ready_level.cmp(&b.ready_level))
+            .then_with(|| a.native.name.cmp(&b.native.name))
+    });
+    let mut ready = ready_mod_ids();
+    let nodes = hot_mods
+        .iter()
+        .map(|item| registry::ModNode {
+            id: &item.native.id,
+            dependencies: &item.native.dependencies,
+        })
+        .collect::<Vec<_>>();
+    let plan = registry::plan_mods(&nodes, &ready);
+    logging::scoped_info_message(
+        "runtime-ready",
+        &format!("hot Mod queue={} dependency_ordered=true", hot_mods.len()),
+    );
+    for (index, reason) in plan.rejected {
+        let mod_phase = if hot_mods[index].native.kind == MOD_TYPE_MOD_NATIVE {
+            "mod_native"
+        } else {
+            "hot_inject"
+        };
+        record_dependency_failure(&hot_mods[index].native, mod_phase, reason);
+    }
+    for index in plan.order {
+        let hot_mod = &hot_mods[index];
+        let native_mod = &hot_mod.native;
+        let mod_phase = if native_mod.kind == MOD_TYPE_MOD_NATIVE {
+            "mod_native"
+        } else {
+            "hot_inject"
+        };
+        if let Some(dependency) = dependency_not_ready(&native_mod.dependencies, &ready) {
+            record_dependency_failure(
+                native_mod,
+                mod_phase,
+                format!("required dependency {dependency} did not load successfully"),
             );
-            for (index, reason) in plan.rejected {
-                let mod_phase = if hot_mods[index].kind == MOD_TYPE_MOD_NATIVE {
-                    "mod_native"
-                } else {
-                    "hot_inject"
-                };
-                record_dependency_failure(&hot_as_native(&hot_mods[index]), mod_phase, reason);
-            }
-            for index in plan.order {
-                let hot_mod = &hot_mods[index];
-                let native_mod = hot_as_native(hot_mod);
-                let mod_phase = if hot_mod.kind == MOD_TYPE_MOD_NATIVE {
-                    "mod_native"
-                } else {
-                    "hot_inject"
-                };
-                if let Some(dependency) = dependency_not_ready(&hot_mod.dependencies, &ready) {
-                    record_dependency_failure(
-                        &native_mod,
-                        mod_phase,
-                        format!("required dependency {dependency} did not load successfully"),
-                    );
-                    continue;
-                }
+            continue;
+        }
 
-                let readiness_reached =
-                    runtime_ready::wait_for(hot_mod.ready_level, HOT_INJECT_WAIT_TIMEOUT);
-                if !readiness_reached {
-                    record_dependency_failure(
-                        &native_mod,
-                        mod_phase,
-                        format!(
-                            "runtime readiness {} timed out; refusing unsafe load",
-                            hot_mod.ready_level.as_str()
-                        ),
-                    );
-                    continue;
-                }
-                runtime_ready::wait_until_oep_delay(hot_mod.inject_delay_ms);
-                logging::info_message(&format!(
-                    "Loading {} Mod: {} <{}> readiness={} delay_from_oep={}ms",
-                    if hot_mod.kind == MOD_TYPE_MOD_NATIVE { "Native" } else { "Delayed" },
-                    hot_mod.name,
-                    hot_mod.dll_path.file_name().unwrap_or_default().to_string_lossy(),
-                    hot_mod.ready_level.as_str(),
-                    hot_mod.inject_delay_ms,
-                ));
-                if unsafe { load_library(&native_mod, mod_phase, false) } {
-                    ready.insert(hot_mod.id.to_ascii_lowercase());
-                    ready.insert(hot_mod.name.to_ascii_lowercase());
-                }
-            }
-        });
+        let readiness_reached =
+            runtime_ready::wait_for(hot_mod.ready_level, HOT_INJECT_WAIT_TIMEOUT);
+        if !readiness_reached {
+            record_dependency_failure(
+                native_mod,
+                mod_phase,
+                format!(
+                    "runtime readiness {} timed out; refusing unsafe load",
+                    hot_mod.ready_level.as_str()
+                ),
+            );
+            continue;
+        }
+        runtime_ready::wait_until_oep_delay(hot_mod.inject_delay_ms);
+        logging::info_message(&format!(
+            "Loading {} Mod: {} <{}> readiness={} delay_from_oep={}ms",
+            if native_mod.kind == MOD_TYPE_MOD_NATIVE {
+                "Native"
+            } else {
+                "Delayed"
+            },
+            native_mod.name,
+            native_mod
+                .dll_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            hot_mod.ready_level.as_str(),
+            hot_mod.inject_delay_ms,
+        ));
+        if unsafe { load_library(native_mod, mod_phase, false) } {
+            ready.insert(native_mod.id.to_ascii_lowercase());
+            ready.insert(native_mod.name.to_ascii_lowercase());
+        }
+    }
 }
 
 fn is_dll_path(path: &Path) -> bool {
@@ -1340,8 +1193,8 @@ unsafe fn load_library(preload: &PreloadMod, phase: &str, silent_success: bool) 
     );
 
     if success {
-        if !silent_success {
-            logging::scoped_info_message(
+        if !silent_success && logging::debug_enabled() {
+            logging::scoped_debug_message(
                 "native-loader",
                 &format!(
                     "LOAD_SUCCESS | phase={} name={} handle={} resolved={} stage={}",
@@ -1432,6 +1285,69 @@ mod tests {
         packaged_manifest_path, parse_manifest_json, resolve_hot_ready_level, MOD_TYPE_MOD_NATIVE,
         MOD_TYPE_MOD_PRELOAD,
     };
+
+    #[test]
+    #[ignore = "requires fresh Windows fixture process and locally built inert DLLs"]
+    fn windows_fixture_checks_real_dependencies_and_reverification() {
+        use super::*;
+        let dir = PathBuf::from(std::env::var_os("BLOADER_NATIVE_TEST_FIXTURES").unwrap());
+        let entry = |relative: &str, wanted: &str| {
+            let json = serde_json::json!({
+                "name": "BlFixture", "entry": relative, "type": "mod-preload",
+                "verify_exports": [wanted],
+            });
+            PreloadMod::from_manifest(
+                parse_manifest_json(&json.to_string()).unwrap(),
+                dir.join(relative),
+            )
+        };
+        let load = |relative: &str, wanted: &str| unsafe {
+            load_and_verify_native(&entry(relative, wanted), "fixture", false)
+        };
+        let good = load("fixture-native.dll", "bl_test_healthy");
+        assert_eq!(good.stage, "verified");
+        assert!(good.module_handle.is_some());
+        let again = load("fixture-native.dll", "bl_test_healthy");
+        assert_eq!(again.stage, "already_loaded_verified");
+        assert_eq!(good.module_handle, again.module_handle);
+        let invalid = load("fixture-native.dll", "bl_unused_export");
+        assert_eq!(invalid.stage, "export_verification");
+        assert!(invalid.detail.contains("bl_unused_export"));
+        let collision = load(r"collision\fixture-native.dll", "bl_test_healthy");
+        assert_eq!(collision.stage, "preexisting_module_collision");
+
+        let missing = load("fixture-absent.dll", "bl_test_healthy");
+        assert_eq!(missing.stage, "entry_validation");
+        assert!(matches!(
+            checked_entry_in_root(&dir.canonicalize().unwrap(), &dir, "fixture-absent.dll"),
+            Err(EntryIssue::Missing)
+        ));
+        let x86 = load("fixture32.dll", "bl_fixture_dependency");
+        assert_eq!(x86.stage, "load_library");
+        assert!(x86.detail.contains("0x014C"), "{}", x86.detail);
+
+        let absent_dep = load("fixture-with-dep.dll", "bl_test_healthy");
+        assert_eq!(absent_dep.stage, "load_library");
+        assert!(
+            absent_dep
+                .detail
+                .contains("An indirect dependency may be absent"),
+            "{}",
+            absent_dep.detail
+        );
+        assert!(
+            !absent_dep
+                .detail
+                .contains("bl_fixture_missing_dependency.dll")
+        );
+        let dep = dir
+            .join("vendor-deps")
+            .join("bl_fixture_missing_dependency.dll");
+        let wide = wide_null(dep.as_os_str());
+        unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("known local inert dependency");
+        let restored = load("fixture-with-dep.dll", "bl_test_healthy");
+        assert_eq!(restored.stage, "verified", "{}", restored.detail);
+    }
     use crate::bootstrap::runtime_ready::ReadyLevel;
 
     #[test]

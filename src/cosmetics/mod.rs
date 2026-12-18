@@ -142,14 +142,19 @@ pub fn install(config: &Config, game_dir: &Path) -> bool {
         HOOK_INSTALLED.store(false, Ordering::SeqCst);
         return false;
     }
-    // A cold installation refreshes asynchronously; subsequent launches
-    // already have their cached community registry before the game starts.
-    community_capes::refresh();
     logging::scoped_info_message(
         "cosmetics",
         "local cape resources ready; WinHTTP hooks installed before OEP; config_source=builtin",
     );
     true
+}
+
+/// Bootstrap calls this after the critical startup interval. Already
+/// downloaded offers are still available synchronously via preload().
+pub fn refresh_community_after_startup() {
+    if HOOK_INSTALLED.load(Ordering::Acquire) {
+        community_capes::refresh();
+    }
 }
 
 /// config.json 热重载扇出点（Config::apply_update 调用）。

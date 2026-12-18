@@ -112,8 +112,26 @@ static LOGGING_READY: OnceLock<()> = OnceLock::new();
 static LATEST_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static ARCHIVE_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LATEST_PREPARED: OnceLock<()> = OnceLock::new();
-static LATEST_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
-static ARCHIVE_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
+static TRACE_FILE_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
+
+/// Both destinations use the same filter and format. Serialize and queue
+/// each record once, without reducing the configured backlog capacity.
+struct TraceFilePair<A, B>(A, B);
+
+impl<A: Write, B: Write> Write for TraceFilePair<A, B> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let latest = self.0.write_all(bytes);
+        let archive = self.1.write_all(bytes);
+        // Attempt both even if the first file cannot be written.
+        latest.and(archive).map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let latest = self.0.flush();
+        let archive = self.1.flush();
+        latest.and(archive)
+    }
+}
 
 // 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG, 5=TRACE.
 static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(3);
@@ -210,25 +228,15 @@ pub fn init(level: &str) {
 
     let latest_appender = tracing_appender::rolling::never(latest_dir, latest_name);
     let archive_appender = tracing_appender::rolling::never(archive_dir, archive_name);
-    let (latest_writer, latest_guard) = tracing_appender::non_blocking(latest_appender);
-    let (archive_writer, archive_guard) = tracing_appender::non_blocking(archive_appender);
-    let _ = LATEST_GUARD.set(latest_guard);
-    let _ = ARCHIVE_GUARD.set(archive_guard);
-
-    let latest_file_layer = fmt::layer()
+    let (writer, guard) =
+        tracing_appender::non_blocking(TraceFilePair(latest_appender, archive_appender));
+    let _ = TRACE_FILE_GUARD.set(guard);
+    let file_layer = fmt::layer()
         .event_format(ConsoleFileFormat)
-        .with_writer(latest_writer)
-        .with_filter(filter.clone());
-    let archive_file_layer = fmt::layer()
-        .event_format(ConsoleFileFormat)
-        .with_writer(archive_writer)
+        .with_writer(writer)
         .with_filter(filter);
 
-    match tracing_subscriber::registry()
-        .with(latest_file_layer)
-        .with(archive_file_layer)
-        .try_init()
-    {
+    match tracing_subscriber::registry().with(file_layer).try_init() {
         Ok(()) => write_bootstrap_marker(
             "logging.tracing.init.ok sink=files format=console-standard",
         ),
@@ -553,15 +561,43 @@ pub fn scoped_trace_message(scope: &str, message: &str) {
 }
 
 pub fn write_bootstrap_marker(message: &str) {
-    let file_line = format!(
+    let file_line = bootstrap_line(message);
+    write_bytes_to_bootstrap_file(file_line.as_bytes());
+    emit_bootstrap_line(message, &file_line);
+}
+
+pub fn replay_bootstrap_markers(markers: &[String]) {
+    let mut file = String::new();
+    let ranges: Vec<_> = markers
+        .iter()
+        .map(|marker| {
+            let start = file.len();
+            file.push_str(&bootstrap_line(marker));
+            start..file.len()
+        })
+        .collect();
+    if !file.is_empty() {
+        write_bytes_to_bootstrap_file(file.as_bytes());
+    }
+    // Keep debugger/console delivery line-by-line. The critical live-marker
+    // path above remains synchronous and available before the replay.
+    for (marker, range) in markers.iter().zip(ranges) {
+        emit_bootstrap_line(marker, &file[range]);
+    }
+}
+
+fn bootstrap_line(message: &str) -> String {
+    format!(
         "[{}] [BOOT] [tid={}] [thread={}] {}\r\n",
         Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
         current_thread_id(),
         current_thread_name(),
         message
-    );
-    write_bytes_to_bootstrap_file(file_line.as_bytes());
-    write_debug_string(&file_line);
+    )
+}
+
+fn emit_bootstrap_line(message: &str, file_line: &str) {
+    write_debug_string(file_line);
 
     if console_is_ready() && console_should_show(Level::DEBUG, "bootstrap", message) {
         let (timestamp_full, _) = current_console_timestamp();
@@ -602,16 +638,30 @@ fn flush_early_events() {
     let Some(store) = EARLY_EVENTS.get() else { return; };
     let entries = {
         let mut lock = store.lock().unwrap_or_else(|e| e.into_inner());
-        lock.drain(..).collect::<Vec<_>>()
+        // Nothing needs the bootstrap queue's allocation after this handoff.
+        std::mem::take(&mut *lock)
     };
-    if !file_io_policy::writes_allowed() { return; }
+    if !file_io_policy::writes_allowed() {
+        return;
+    }
+    // Early events arrive before the tracing filter is installed. Apply the
+    // configured level during replay so INFO files do not replay DEBUG detail.
+    let max_level = CONSOLE_LEVEL.load(Ordering::Acquire);
+    let mut bytes = String::new();
     for event in entries {
+        if level_rank(event.level) > max_level {
+            continue;
+        }
         // Preserve early events without replaying them as captured native output.
-        let text = format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            bytes,
             "EARLY [{}] [{}] [{}] {}\r\n",
             event.timestamp, level_label(event.level), event.scope, event.message
         );
-        write_bytes_to_bootstrap_file(text.as_bytes());
+    }
+    if !bytes.is_empty() {
+        write_bytes_to_bootstrap_file(bytes.as_bytes());
     }
 }
 
@@ -2128,5 +2178,50 @@ mod console_capability_tests {
         assert!(vt_mode_enabled(
             ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
         ));
+    }
+}
+
+#[cfg(test)]
+mod trace_file_pair_tests {
+    use super::*;
+
+    struct Unavailable(bool);
+
+    impl Write for Unavailable {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0 = true;
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn delivers_the_same_bytes_in_order_to_both_destinations() {
+        let mut pair = TraceFilePair(Vec::new(), Vec::new());
+        pair.write_all(b"first\n").unwrap();
+        pair.write_all(b"second\n").unwrap();
+        pair.flush().unwrap();
+        assert_eq!(pair.0, b"first\nsecond\n");
+        assert_eq!(pair.0, pair.1);
+    }
+
+    #[test]
+    fn a_write_error_at_either_destination_does_not_skip_the_other() {
+        let mut pair = TraceFilePair(Unavailable(false), Vec::new());
+        assert_eq!(pair.write(b"line").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(pair.1, b"line");
+        let mut pair = TraceFilePair(Vec::new(), Unavailable(false));
+        assert_eq!(pair.write(b"line").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(pair.0, b"line");
+    }
+
+    #[test]
+    fn flush_does_not_skip_the_second_destination_if_the_first_fails() {
+        let mut pair = TraceFilePair(Unavailable(false), Unavailable(false));
+        assert!(pair.flush().is_err());
+        assert!(pair.0.0 && pair.1.0);
     }
 }

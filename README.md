@@ -268,14 +268,13 @@ manifest.json
 允许文件写入的版本主要使用：
 
 ```text
-logs/latest.log
+logs/bloader/latest.log
 logs/archive/bloader-<timestamp>.log
-logs/native-load-status.json
 logs/mods/<name>-<id>.log
-logs/mod-registry.json
+logs/bloader/startup-timing.jsonl (仅手动启用启动计时)
 ```
 
-`latest.log` 和 archive tracing sink 包含 target、线程 ID、线程名、源文件和行号。完整 DEBUG 为默认有效等级；只有显式 `log_level=trace` 才启用 TRACE。
+`latest.log` 和归档包含 target、线程 ID、线程名、源文件和行号。完整 DEBUG 为默认有效等级；只有显式 `log_level=trace` 才启用 TRACE。预加载明细直接进入日志与运行中诊断，不再单独写旧的状态 JSON。
 
 1.17–1.19 的 legacy UWP 模式不创建上述文件，诊断改走控制台、`OutputDebugStringW` 和匿名内存管道。
 
@@ -301,6 +300,9 @@ XUser token async provider | op=GetResult | result=S_OK | ...
 若没有安全会话，日志会明确说明不主动加载系统 Runtime、不安装 Hook，并继续使用微软官方 XUser。
 
 ## 配置
+
+遇到 DLL 未找到、架构/导出不匹配或解包版 WinRT 运行时问题，见 [加载失败排查](docs/LOADER_DIAGNOSTICS.md)。
+需要查看 DLL、预加载、原入口放行的耗时和内存，见 [启动计时](docs/STARTUP_TIMING.md)。
 
 BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 

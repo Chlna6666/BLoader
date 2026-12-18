@@ -53,7 +53,7 @@ pub fn preload(cache: PathBuf, locale: String, enabled: bool) {
     }
 }
 
-/// The CDN is refreshed asynchronously after native hooks are installed.
+/// Cached resources were prepared before native hooks; only freshness is deferred.
 pub fn refresh() {
     if ENABLED.load(Ordering::Acquire) && RUNTIME.get().is_some() {
         refresh_in_background();
@@ -105,6 +105,7 @@ fn refresh_in_background() {
     if std::thread::Builder::new()
         .name("bloader-community-capes".into())
         .spawn(|| {
+            crate::platform::utils::lower_current_worker_priority();
             if let Some(runtime) = RUNTIME.get() {
                 // Startup preloading has already prepared the cached registry.
                 if ENABLED.load(Ordering::Acquire) {

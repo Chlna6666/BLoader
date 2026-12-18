@@ -1,11 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// A BLoader-owned native Mod. LeviLamina's own versioned manifest
-/// dependencies are deliberately delegated to LeviLamina's registrar.
-#[derive(Clone, Debug)]
-pub(super) struct ModNode {
-    pub id: String,
-    pub dependencies: Vec<String>,
+/// dependencies remain the responsibility of its registrar.
+pub(super) struct ModNode<I, D> {
+    pub id: I,
+    pub dependencies: D,
 }
 
 pub(super) struct LoadPlan {
@@ -13,88 +13,142 @@ pub(super) struct LoadPlan {
     pub rejected: Vec<(usize, String)>,
 }
 
-/// Deterministic depth-first topological planning. A rejected provider blocks
-/// its dependents; missing IDs, duplicate IDs and cycles are hard failures.
-pub(super) fn plan_mods(nodes: &[ModNode], already_ready: &HashSet<String>) -> LoadPlan {
-    let mut by_id = HashMap::<String, usize>::new();
-    let mut duplicates = HashSet::<String>::new();
+#[derive(Clone, Copy)]
+enum State {
+    Unseen,
+    Visiting,
+    Ready,
+    Failed,
+}
+
+struct Visit {
+    index: usize,
+    next_dependency: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Provider {
+    Unique(usize),
+    Duplicate(usize),
+}
+
+/// Deterministic depth-first topological planning, with an explicit stack so
+/// dependency depth cannot exhaust the game's startup stack. Empty/duplicate
+/// IDs, missing dependencies, cycles and rejected providers still fail.
+pub(super) fn plan_mods<I: AsRef<str>, D: AsRef<[String]>>(
+    nodes: &[ModNode<I, D>],
+    already_ready: &HashSet<String>,
+) -> LoadPlan {
+    let mut by_id = HashMap::<String, Provider>::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
-        let id = node.id.trim().to_ascii_lowercase();
-        if by_id.insert(id.clone(), index).is_some() {
-            duplicates.insert(id);
-        }
+        by_id
+            .entry(node.id.as_ref().trim().to_ascii_lowercase())
+            .and_modify(|slot| *slot = Provider::Duplicate(index))
+            .or_insert(Provider::Unique(index));
     }
+    let mut states = vec![State::Unseen; nodes.len()];
+    let mut errors = vec![None::<String>; nodes.len()];
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut stack = Vec::<Visit>::new();
 
-    fn visit(
-        index: usize,
-        nodes: &[ModNode],
-        by_id: &HashMap<String, usize>,
-        duplicates: &HashSet<String>,
-        already_ready: &HashSet<String>,
-        states: &mut [u8],
-        errors: &mut [Option<String>],
-        order: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        match states[index] {
-            1 => return Err(format!("dependency cycle involving {}", nodes[index].id)),
-            2 => return Ok(()),
-            3 => return Err(errors[index].clone().unwrap_or_else(|| "dependency unavailable".into())),
-            _ => {}
+    for start in 0..nodes.len() {
+        if !matches!(states[start], State::Unseen) {
+            continue;
         }
-
-        let id = nodes[index].id.trim().to_ascii_lowercase();
-        if id.is_empty() || duplicates.contains(&id) {
-            let reason = format!("empty or duplicated Mod ID: {}", nodes[index].id);
-            states[index] = 3;
-            errors[index] = Some(reason.clone());
-            return Err(reason);
-        }
-
-        states[index] = 1;
-        for dependency in &nodes[index].dependencies {
-            let required = dependency.trim().to_ascii_lowercase();
-            if already_ready.contains(&required) {
+        enter(start, &nodes, &by_id, &mut states, &mut errors, &mut stack);
+        while let Some(frame) = stack.last_mut() {
+            let i = frame.index;
+            let node = &nodes[i];
+            let Some(dep) = node.dependencies.as_ref().get(frame.next_dependency) else {
+                states[i] = State::Ready;
+                order.push(i);
+                stack.pop();
+                continue;
+            };
+            let required = folded(dep);
+            if already_ready.contains(required.as_ref()) {
+                frame.next_dependency += 1;
                 continue;
             }
-            let result = match by_id.get(&required) {
-                Some(&target) => visit(
-                    target, nodes, by_id, duplicates, already_ready,
-                    states, errors, order,
-                ),
-                None => Err(format!("missing dependency {dependency}")),
+            let failure = match by_id.get(required.as_ref()) {
+                Some(Provider::Unique(target)) => match states[*target] {
+                    State::Unseen => {
+                        enter(
+                            *target,
+                            &nodes,
+                            &by_id,
+                            &mut states,
+                            &mut errors,
+                            &mut stack,
+                        );
+                        continue;
+                    }
+                    State::Ready => {
+                        frame.next_dependency += 1;
+                        continue;
+                    }
+                    State::Visiting => {
+                        format!("dependency cycle involving {}", nodes[*target].id.as_ref())
+                    }
+                    State::Failed => errors[*target].as_ref().unwrap().clone(),
+                },
+                Some(Provider::Duplicate(last)) => {
+                    // Preserve the original last-provider detail for a
+                    // dependency with a case-insensitive duplicated ID.
+                    format!("empty or duplicated Mod ID: {}", nodes[*last].id.as_ref())
+                }
+                None => format!("missing dependency {dep}"),
             };
-            if let Err(error) = result {
-                let reason = format!("{} requires {}: {error}", nodes[index].id, dependency);
-                states[index] = 3;
-                errors[index] = Some(reason.clone());
-                return Err(reason);
-            }
+            errors[i] = Some(format!("{} requires {dep}: {failure}", node.id.as_ref()));
+            states[i] = State::Failed;
+            stack.pop();
         }
-        states[index] = 2;
-        order.push(index);
-        Ok(())
     }
-
-    let mut states = vec![0u8; nodes.len()];
-    let mut errors = vec![None; nodes.len()];
-    let mut order = Vec::with_capacity(nodes.len());
-    for index in 0..nodes.len() {
-        let _ = visit(
-            index, nodes, &by_id, &duplicates, already_ready,
-            &mut states, &mut errors, &mut order,
-        );
-    }
-    let rejected = errors.into_iter().enumerate()
-        .filter_map(|(index, reason)| reason.map(|reason| (index, reason)))
+    let rejected = errors
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.map(|e| (i, e)))
         .collect();
     LoadPlan { order, rejected }
+}
+
+fn enter<I: AsRef<str>, D>(
+    index: usize,
+    nodes: &[ModNode<I, D>],
+    ids: &HashMap<String, Provider>,
+    state: &mut [State],
+    errors: &mut [Option<String>],
+    stack: &mut Vec<Visit>,
+) {
+    let id = nodes[index].id.as_ref();
+    let normalized = folded(id);
+    if normalized.is_empty() || matches!(ids.get(normalized.as_ref()), Some(Provider::Duplicate(_)))
+    {
+        errors[index] = Some(format!("empty or duplicated Mod ID: {id}"));
+        state[index] = State::Failed;
+    } else {
+        state[index] = State::Visiting;
+        stack.push(Visit {
+            index,
+            next_dependency: 0,
+        });
+    }
+}
+
+fn folded(id: &str) -> Cow<'_, str> {
+    let trimmed = id.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn node(id: &str, deps: &[&str]) -> ModNode {
+    fn node(id: &str, deps: &[&str]) -> ModNode<String, Vec<String>> {
         ModNode {
             id: id.into(),
             dependencies: deps.iter().map(|dep| (*dep).into()).collect(),
@@ -123,6 +177,23 @@ mod tests {
         let plan = plan_mods(&[node("Addon", &["NotInstalled"])], &HashSet::new());
         assert!(plan.order.is_empty());
         assert_eq!(plan.rejected.len(), 1);
+    }
+
+    #[test]
+    fn large_reversed_chain_is_ordered_without_call_stack_growth() {
+        let nodes = (0..16_384)
+            .map(|n| ModNode {
+                id: format!("bench{n}"),
+                dependencies: if n == 16_383 {
+                    vec![]
+                } else {
+                    vec![format!("bench{}", n + 1)]
+                },
+            })
+            .collect::<Vec<_>>();
+        let plan = plan_mods(&nodes, &HashSet::new());
+        assert!(plan.rejected.is_empty());
+        assert!(plan.order.into_iter().eq((0..nodes.len()).rev()));
     }
 
     #[test]

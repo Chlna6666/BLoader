@@ -28,6 +28,7 @@ pub unsafe extern "system" fn DllMain(
 ) -> i32 {
     match call_reason {
         DLL_PROCESS_ATTACH => {
+            crate::bootstrap::startup_metrics::record_attach();
             crate::platform::utils::set_loader_module_handle(hinstance.0 as usize);
             crate::platform::utils::set_exe_cwd();
             crate::platform::logging::note_process_start();
@@ -78,9 +79,9 @@ pub unsafe extern "system" fn DllMain(
                 }
             }
         }
-        DLL_PROCESS_DETACH => {
-            logging::write_bootstrap_marker("bootstrap.process_detach");
-        }
+        // Process teardown can run after Rust TLS has been destroyed. Do not
+        // format logs, lock a sink or initialize diagnostics under the loader lock.
+        DLL_PROCESS_DETACH => {}
         _ => {}
     }
     1
@@ -98,13 +99,16 @@ fn run_bootstrap_late_attach() {
         "bootstrap.thread.start execution=late-attach-worker",
     );
     crate::bootstrap::runtime_ready::mark_oep_released("late-attach");
-    let _ = run_bootstrap_sequence("late-attach-worker");
+    if run_bootstrap_sequence("late-attach-worker") {
+        crate::bootstrap::startup_metrics::finish(false);
+    }
 }
 
 fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
     // Load the launch policy before any third-party DLL, including PreLoader.
     // The same immutable startup snapshot governs both OEP preloads and normal mods.
     let config = config::Config::load();
+    crate::bootstrap::startup_metrics::enable_if_requested();
     crate::platform::logging::write_bootstrap_marker(&format!(
         "bootstrap.config.early_loaded disable_mod_loading={} cosmetics={}",
         config.disable_mod_loading, config.enable_cosmetics
@@ -141,18 +145,23 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
     // LeviLamina owns its own async logger and exception/crash hooks.
     // Avoid process-wide OutputDebugString interception when delegating to
     // PreLoader; standalone BLoader loading retains the compatibility hook.
-    let preloader_present = crate::bootstrap::preloader_proxy::has_priority_preloader(
-        &crate::platform::utils::get_exe_directory(),
-    );
-    if !preloader_present {
-        unsafe { crate::game::game_log::install(); }
+    let game_dir = crate::platform::utils::get_exe_directory();
+    let preloader_candidate = crate::bootstrap::preloader_proxy::discover(&game_dir);
+    if preloader_candidate.is_none() {
+        unsafe {
+            crate::game::game_log::install();
+        }
     } else {
         crate::platform::logging::write_bootstrap_marker(
             "bootstrap.game_log.delegated owner=PreLoader transport=live-console-capture",
         );
     }
 
-    let premain_result = panic::catch_unwind(|| unsafe { prepare_premain_preloads(execution_mode, &config) });
+    crate::bootstrap::startup_metrics::mark_preloads(true);
+    let premain_result = panic::catch_unwind(|| unsafe {
+        prepare_premain_preloads(execution_mode, &config, &game_dir, preloader_candidate)
+    });
+    crate::bootstrap::startup_metrics::mark_preloads(false);
     let (preloader_summary, loaded_summary) = match premain_result {
         Ok(summary) => summary,
         Err(panic_payload) => {
@@ -161,6 +170,7 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
                 "bootstrap.premain.panic execution={execution_mode} {details}"
             ));
             report_bootstrap_panic(&details, execution_mode);
+            crate::bootstrap::startup_metrics::failed();
             return false;
         }
     };
@@ -170,6 +180,7 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
     }) {
         let details = panic_payload_to_string(panic_payload.as_ref());
         report_bootstrap_panic(&details, execution_mode);
+        crate::bootstrap::startup_metrics::failed();
         return false;
     }
 
@@ -182,6 +193,8 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
 unsafe fn prepare_premain_preloads(
     execution_mode: &str,
     config: &config::Config,
+    game_dir: &std::path::Path,
+    candidate: Option<crate::bootstrap::preloader_proxy::Candidate>,
 ) -> (
     crate::bootstrap::preloader_proxy::PreloaderProxySummary,
     crate::loader::NativePreloadSummary,
@@ -198,7 +211,6 @@ unsafe fn prepare_premain_preloads(
             crate::loader::NativePreloadSummary::default(),
         );
     }
-    let game_dir = crate::platform::utils::get_exe_directory();
     // The shared mods directory belongs to its original loader. Only explicit
     // bloader.json sidecars opt a package into BLoader; never rename another
     // loader's manifest.json during startup.
@@ -206,7 +218,7 @@ unsafe fn prepare_premain_preloads(
         "bootstrap.preloader.premain.begin phase={execution_mode}"
     ));
 
-    let preloader_summary = crate::bootstrap::preloader_proxy::try_load(&game_dir);
+    let preloader_summary = crate::bootstrap::preloader_proxy::try_load(game_dir, candidate);
     crate::platform::logging::write_bootstrap_marker(&format!(
         "bootstrap.preloader.premain.done discovered={} state={:?} execution={execution_mode}",
         preloader_summary.discovered, preloader_summary.state,
@@ -220,7 +232,7 @@ unsafe fn prepare_premain_preloads(
     // may live under BLoader/mods/ or share mods/ with a bloader.json
     // sidecar. PreLoader/LeviLamina remain sole owners of their DLLs; no
     // fallback loads their native/preload-native modules directly.
-    let loaded_summary = crate::loader::load_mod_preloads_before_oep(&game_dir);
+    let loaded_summary = crate::loader::load_mod_preloads_before_oep(game_dir);
     crate::platform::logging::write_bootstrap_marker(&format!(
         "bootstrap.native_preload.premain.done discovered={} attempted={} verified={} failed={} required_failed={} execution={execution_mode}",
         loaded_summary.discovered,
@@ -296,12 +308,11 @@ unsafe fn bootstrap(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("<unknown>");
-    let application_version =
-        crate::platform::utils::current_application_version().unwrap_or_else(|| "unknown".to_string());
+    let application_version = crate::platform::file_io_policy::host_version().unwrap_or("unknown");
 
     let current_locale = crate::platform::i18n::current_locale();
     logging::startup_banner(
-        PKG_NAME, VERSION, application_name, &application_version, &current_locale,
+        PKG_NAME, VERSION, application_name, application_version, &current_locale,
     );
     logging::info_message(&format!(
         "Host application: {} v{}",
@@ -345,10 +356,15 @@ unsafe fn bootstrap(
     );
 
     let game_dir = crate::platform::utils::get_exe_directory();
+    // Pin the physical log directory before any custom file paths are hooked.
+    let startup_logs = if crate::platform::file_io_policy::writes_allowed() {
+        game_dir.canonicalize().ok().map(|path| path.join("logs"))
+    } else {
+        None
+    };
     crate::game::launch_info::install(&game_dir);
-    let native_preload_summary = crate::loader::publish_native_preload_reports();
-    let native_load_failure_message = crate::loader::required_native_failure_message();
-    let native_load_success_message = crate::loader::native_success_notification_message();
+    let (native_preload_summary, native_load_failure_message, native_load_success_message) =
+        crate::loader::publish_native_preload_reports();
     if native_load_failure_message.is_some() {
         crate::platform::logging::scoped_error_message(
             "native-loader",
@@ -398,6 +414,7 @@ unsafe fn bootstrap(
     // 内置披风（Cosmetics 移植）：OEP 前安装 WinHTTP 钩子，
     // 覆盖启动期 marketplace 请求；内部按 enable_cosmetics 门控。
     crate::cosmetics::install(&config, &game_dir);
+    schedule_startup_maintenance(startup_logs, config.enable_cosmetics && config.enable_community_capes);
 
     if config.disable_mod_loading {
         logging::info_message("Mod loading disabled by config.");
@@ -425,6 +442,39 @@ unsafe fn bootstrap(
 }
 
 const POST_OEP_RUNTIME_IO_DELAY_MS: u64 = 1_500;
+const POST_OEP_MAINTENANCE_GRACE_MS: u64 = 3_000;
+
+fn schedule_startup_maintenance(logs: Option<std::path::PathBuf>, refresh_capes: bool) {
+    if logs.is_none() && !refresh_capes {
+        return;
+    }
+    if let Err(error) = thread::Builder::new()
+        .name("bloader-startup-maintenance".to_string())
+        .spawn(move || {
+            crate::platform::utils::lower_current_worker_priority();
+            // Measure the delay from actual OEP release, never from DllMain
+            // entry or window creation. This is a grace period, not a first-
+            // frame signal; long-loading hosts may still be rendering later.
+            if !crate::bootstrap::runtime_ready::wait_for(
+                crate::bootstrap::runtime_ready::ReadyLevel::Process,
+                Duration::from_secs(30),
+            ) {
+                return;
+            }
+            crate::bootstrap::runtime_ready::wait_until_oep_delay(POST_OEP_MAINTENANCE_GRACE_MS);
+            if refresh_capes {
+                crate::cosmetics::refresh_community_after_startup();
+            }
+            if let Some(logs) = logs {
+                logging::maintain_after_startup(logs);
+            }
+        })
+    {
+        logging::scoped_warn_message("bootstrap", &format!(
+            "Post-startup maintenance deferred until next launch: {error}"
+        ));
+    }
+}
 
 fn schedule_post_oep_runtime_io(enable_debug_console: bool, preloader_present: bool) {
     crate::platform::logging::write_bootstrap_marker(&format!(

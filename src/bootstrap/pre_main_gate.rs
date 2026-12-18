@@ -380,6 +380,7 @@ unsafe extern "system" fn pre_main_dispatch() -> ! {
     if saved_context.is_null() {
         terminate_for_gate_failure();
     }
+    crate::bootstrap::startup_metrics::finish(true);
     rtl_restore_context(saved_context, ptr::null());
 
     // RtlRestoreContext must not return. If it does, do not continue with the

@@ -34,20 +34,12 @@ impl PreloaderProxySummary {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Candidate {
-    id: String,
-    name: String,
+pub(crate) struct Candidate {
     version: Option<String>,
     path: PathBuf,
-    log_aliases: Vec<String>,
 }
 
-pub fn has_priority_preloader(game_dir: &Path) -> bool {
-    !discover_candidates(game_dir).is_empty()
-}
-
-pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
+pub unsafe fn try_load(game_dir: &Path, candidate: Option<Candidate>) -> PreloaderProxySummary {
     if crate::platform::console::early_console_requested() {
         crate::platform::console::init_console_window_early();
         crate::platform::console::activate_console_logging();
@@ -65,10 +57,7 @@ pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
     }
 
     let started = Instant::now();
-    let mut candidates = discover_candidates(game_dir);
-    candidates.sort_by(|a, b| a.path.cmp(&b.path));
-
-    if candidates.is_empty() {
+    let Some(candidate) = candidate else {
         let dir = game_dir.join("mods").join("PreLoader");
         if dir.join(PRELOADER_DLL).is_file() {
             logging::scoped_warn_message(
@@ -81,7 +70,7 @@ pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
             discovered: 0,
             state: PreloaderProxyState::NotFound,
         };
-    }
+    };
 
     // A GUI-subsystem Minecraft process may have no standard output handle.
     // Only repair missing Win32 handles. Never rebind another loader's CRT
@@ -91,29 +80,26 @@ pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
     // that fallback is necessary because its FileSink does not flush INFO.
     crate::platform::console_capture::install_crt_fwrite_capture();
     crate::platform::console_capture::install_crt_write_capture();
-    let discovered = candidates.len();
-    let candidate = candidates.remove(0);
+    let discovered = 1;
     let expected = canonical_or_original(&candidate.path);
     let identity = mod_diagnostics::register_discovered(
-        candidate.id.clone(),
-        candidate.name.clone(),
-        candidate.version.clone(),
+        "PreLoader",
+        "PreLoader",
+        candidate.version,
         PRELOAD_TYPE,
         &expected,
-        candidate.log_aliases.clone(),
+        Vec::new(),
     );
 
     logging::write_bootstrap_marker(&format!(
-        "preloader.priority.detected name={} path={} type={} phase=bootstrap-thread-first",
-        candidate.name,
+        "preloader.priority.detected name=PreLoader path={} type={} phase=bootstrap-thread-first",
         expected.display(),
         PRELOAD_TYPE
     ));
     logging::scoped_info_message(
         "preloader",
         &format!(
-            "Priority preload detected | {} | {}",
-            candidate.name,
+            "Priority preload detected | PreLoader | {}",
             expected.display()
         ),
     );
@@ -254,11 +240,8 @@ pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
             }
         }
         Err(error) => {
-            let detail = format!(
-                "LoadLibraryW failed code=0x{:08X} message={}",
-                error.code().0 as u32,
-                error.message()
-            );
+            let detail =
+                crate::platform::utils::library_load_error("LoadLibraryW", &error, &expected);
             mod_diagnostics::mark_failed(&identity, "preloader_load", &detail);
             logging::scoped_error_message(
                 "preloader",
@@ -285,38 +268,29 @@ pub unsafe fn try_load(game_dir: &Path) -> PreloaderProxySummary {
 /// Its BLoader-only metadata type is *preloader-bootstrap*. The descriptor
 /// lives in bloader.json, invisible to PreLoader/LeviLamina's manifest.json
 /// scanners. Never move or delete PreLoader.dll during startup.
-fn discover_candidates(game_dir: &Path) -> Vec<Candidate> {
+pub(crate) fn discover(game_dir: &Path) -> Option<Candidate> {
     let dir = game_dir.join("mods").join("PreLoader");
     let path = dir.join(PRELOADER_DLL);
     if !path.is_file() {
-        return Vec::new();
+        return None;
     }
     // Only BLoader-owned metadata can authorize loading PreLoader.dll.
     // LeviLamina's manifest.json must never be accepted as a bootstrap
     // fallback, even if it happens to contain an old BLoader type string.
     let manifest = fs::read_to_string(dir.join("bloader.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    let is_bootstrap = manifest.as_ref().is_some_and(|manifest| {
-        manifest.get("type").and_then(serde_json::Value::as_str) == Some(PRELOAD_TYPE)
-            && manifest.get("entry").and_then(serde_json::Value::as_str) == Some(PRELOADER_DLL)
-            && manifest.get("name").and_then(serde_json::Value::as_str) == Some("PreLoader")
-    });
-    if !is_bootstrap {
-        return Vec::new();
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?;
+    if manifest.get("type")?.as_str() != Some(PRELOAD_TYPE)
+        || manifest.get("entry")?.as_str() != Some(PRELOADER_DLL)
+        || manifest.get("name")?.as_str() != Some("PreLoader")
+    {
+        return None;
     }
     let version = manifest
-        .as_ref()
-        .and_then(|manifest| manifest.get("version"))
+        .get("version")
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned);
-    vec![Candidate {
-        id: "PreLoader".to_string(),
-        name: "PreLoader".to_string(),
-        version,
-        path,
-        log_aliases: Vec::new(),
-    }]
+    Some(Candidate { version, path })
 }
 
 fn module_by_name(name: &str) -> Option<HMODULE> {
@@ -329,7 +303,7 @@ fn canonical_or_original(path: &Path) -> PathBuf {
 }
 
 fn paths_equivalent(left: &Path, right: &Path) -> bool {
-    normalize_path(left) == normalize_path(right)
+    left == right || normalize_path(left) == normalize_path(right)
 }
 
 fn normalize_path(path: &Path) -> String {

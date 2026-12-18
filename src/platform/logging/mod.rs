@@ -2,7 +2,8 @@ mod backend;
 mod source;
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -25,15 +26,23 @@ static ARCHIVE_RETENTION_DAYS: AtomicU32 = AtomicU32::new(DEFAULT_ARCHIVE_RETENT
 static EFFECTIVE_LEVEL: AtomicU8 = AtomicU8::new(3);
 static LOGGING_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static BOOTSTRAP_BACKLOG: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static MAINTENANCE_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn debug_enabled() -> bool {
+    EFFECTIVE_LEVEL.load(Ordering::Acquire) >= 4
+}
 
 fn bootstrap_backlog() -> &'static Mutex<Vec<String>> {
     BOOTSTRAP_BACKLOG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub fn set_archive_retention_days(days: u32) {
-    ARCHIVE_RETENTION_DAYS.store(normalize_archive_days(days), Ordering::Release);
-    if backend::is_ready() {
-        let _ = prune_archive_logs();
+    let days = normalize_archive_days(days);
+    let previous = ARCHIVE_RETENTION_DAYS.swap(days, Ordering::AcqRel);
+    if previous != days {
+        if let Some(log_dir) = MAINTENANCE_LOG_DIR.get() {
+            report_archive_prune(log_dir);
+        }
     }
 }
 
@@ -43,8 +52,6 @@ pub fn init(configured_level: &str) {
     EFFECTIVE_LEVEL.store(level_rank, Ordering::Release);
     backend::set_console_level(effective_level);
 
-    cleanup_legacy_diagnostic_artifacts();
-    let pruned = prune_archive_logs().unwrap_or(0);
     backend::init(effective_level);
     LOGGING_CONFIGURED.store(true, Ordering::Release);
 
@@ -55,26 +62,15 @@ pub fn init(configured_level: &str) {
         std::mem::take(&mut *pending)
     };
     if level_rank >= 4 {
-        for marker in pending {
-            backend::write_bootstrap_marker(&marker);
-        }
+        backend::replay_bootstrap_markers(&pending);
     }
+    drop(pending);
 
     if !valid {
         backend::warn_message(&format!(
             "[logging] invalid log_level={configured_level}; using info"
         ));
     }
-    if pruned != 0 {
-        backend::scoped_debug_message(
-            "logging",
-            &format!(
-                "archive cleanup removed {pruned} expired BLoader log file(s) | retention_days={}",
-                ARCHIVE_RETENTION_DAYS.load(Ordering::Acquire)
-            ),
-        );
-    }
-
     crate::platform::startup_diagnostics::emit(configured_level, effective_level);
 }
 
@@ -135,60 +131,102 @@ fn normalize_archive_days(days: u32) -> u32 {
     days.clamp(1, MAX_ARCHIVE_RETENTION_DAYS)
 }
 
-fn cleanup_legacy_diagnostic_artifacts() {
-    if !crate::platform::file_io_policy::writes_allowed() {
+/// Only a real, unre-routed directory in the captured game folder is in scope.
+/// A reparse point or a changed working directory must not retarget deletion.
+fn local_directory(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+    }) && path.canonicalize().is_ok_and(|actual| actual == path)
+}
+
+/// This never blocks log initialization, opening the game window, or GPU start.
+pub fn maintain_after_startup(log_dir: PathBuf) {
+    if !crate::platform::file_io_policy::writes_allowed() || !local_directory(&log_dir) {
+        return;
+    }
+    if MAINTENANCE_LOG_DIR.set(log_dir.clone()).is_err() {
         return;
     }
 
-    for path in [
-        PathBuf::from("logs").join("mod-registry.json"),
-        PathBuf::from("logs").join("native-load-status.json"),
-        PathBuf::from("logs").join("native-load-status.json.tmp"),
-        PathBuf::from("logs").join("preloader-status.json"),
+    for name in [
+        "mod-registry.json",
+        "native-load-status.json",
+        "native-load-status.json.tmp",
+        "preloader-status.json",
     ] {
-        let _ = fs::remove_file(path);
+        let path = log_dir.join(name);
+        if path.canonicalize().is_ok_and(|actual| actual == path) {
+            let _ = fs::remove_file(path);
+        }
     }
-    let _ = fs::remove_dir_all(PathBuf::from("logs").join("captured-stdio"));
+    let retired = log_dir.join("captured-stdio");
+    if local_directory(&retired) {
+        let _ = fs::remove_dir_all(&retired);
+    }
+    report_archive_prune(&log_dir);
 }
 
-fn prune_archive_logs() -> std::io::Result<usize> {
-    if !crate::platform::file_io_policy::writes_allowed() {
-        return Ok(0);
+fn report_archive_prune(log_dir: &Path) {
+    let pruned = prune_archive_logs(log_dir);
+    if pruned != 0 {
+        backend::scoped_debug_message(
+            "logging",
+            &format!(
+                "archive cleanup removed {pruned} expired BLoader log file(s) | retention_days={}",
+                ARCHIVE_RETENTION_DAYS.load(Ordering::Acquire)
+            ),
+        );
     }
+}
 
-    let archive_dir = PathBuf::from("logs").join("archive");
+fn prune_archive_logs(log_dir: &Path) -> usize {
+    let archive_dir = log_dir.join("archive");
+    if !local_directory(&archive_dir) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(&archive_dir) else {
-        return Ok(0);
+        return 0;
     };
-    let max_age = Duration::from_secs(
-        u64::from(ARCHIVE_RETENTION_DAYS.load(Ordering::Acquire)).saturating_mul(86_400),
-    );
     let now = SystemTime::now();
     let mut removed = 0usize;
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        let leaf = entry.file_name();
+        let Some(name) = leaf.to_str() else {
             continue;
         };
         if !name.starts_with("bloader-") || !name.ends_with(".log") {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
             continue;
         };
         let Ok(age) = now.duration_since(modified) else {
             continue;
         };
-        if age >= max_age && fs::remove_file(&path).is_ok() {
-            removed = removed.saturating_add(1);
+        // A settings change during a large scan takes effect before deleting
+        // another archive, rather than applying the old policy to all files.
+        let max_age = Duration::from_secs(
+            u64::from(ARCHIVE_RETENTION_DAYS.load(Ordering::Acquire)) * 86_400,
+        );
+        if age >= max_age {
+            let path = entry.path();
+            if path.canonicalize().is_ok_and(|actual| actual == path)
+                && fs::remove_file(path).is_ok()
+            {
+                removed = removed.saturating_add(1);
+            }
         }
     }
 
-    Ok(removed)
+    removed
 }
 
 fn loader_info_is_debug(message: &str) -> bool {
