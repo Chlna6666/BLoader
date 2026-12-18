@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::c_void;
 use std::mem;
@@ -54,39 +55,6 @@ type CreateFile2FromAppWFn = unsafe extern "system" fn(
     u32,
     *const CREATEFILE2_EXTENDED_PARAMETERS,
 ) -> HANDLE;
-type CreateDirectoryWFn = unsafe extern "system" fn(PCWSTR, *const SECURITY_ATTRIBUTES) -> BOOL;
-type CreateDirectoryExWFn =
-    unsafe extern "system" fn(PCWSTR, PCWSTR, *const SECURITY_ATTRIBUTES) -> BOOL;
-type DeleteFileWFn = unsafe extern "system" fn(PCWSTR) -> BOOL;
-type RemoveDirectoryWFn = unsafe extern "system" fn(PCWSTR) -> BOOL;
-type GetFileAttributesWFn = unsafe extern "system" fn(PCWSTR) -> u32;
-type GetFileAttributesExWFn =
-    unsafe extern "system" fn(PCWSTR, GET_FILEEX_INFO_LEVELS, *mut c_void) -> BOOL;
-type FindFirstFileWFn = unsafe extern "system" fn(PCWSTR, *mut c_void) -> HANDLE;
-type FindFirstFileExWFn = unsafe extern "system" fn(
-    PCWSTR,
-    FINDEX_INFO_LEVELS,
-    *mut c_void,
-    FINDEX_SEARCH_OPS,
-    *const c_void,
-    FIND_FIRST_EX_FLAGS,
-) -> HANDLE;
-type FindFirstFileExFromAppWFn = unsafe extern "system" fn(
-    PCWSTR,
-    FINDEX_INFO_LEVELS,
-    *mut c_void,
-    FINDEX_SEARCH_OPS,
-    *const c_void,
-    u32,
-) -> HANDLE;
-type MoveFileWFn = unsafe extern "system" fn(PCWSTR, PCWSTR) -> BOOL;
-type MoveFileExWFn = unsafe extern "system" fn(PCWSTR, PCWSTR, MOVE_FILE_FLAGS) -> BOOL;
-type MoveFileFromAppWFn = unsafe extern "system" fn(PCWSTR, PCWSTR) -> BOOL;
-type CopyFileWFn = unsafe extern "system" fn(PCWSTR, PCWSTR, BOOL) -> BOOL;
-type ReplaceFileWFn =
-    unsafe extern "system" fn(PCWSTR, PCWSTR, PCWSTR, u32, *mut c_void, *mut c_void) -> BOOL;
-type SetFileAttributesWFn = unsafe extern "system" fn(PCWSTR, FILE_FLAGS_AND_ATTRIBUTES) -> BOOL;
-
 type NtStatus = i32;
 
 #[repr(C)]
@@ -144,27 +112,6 @@ static ORIGINAL_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_FILE_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_FILE2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_FILE2_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_CREATE_DIRECTORY_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_CREATE_DIRECTORY_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_CREATE_DIRECTORY_EX_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_DELETE_FILE_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_DELETE_FILE_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_REMOVE_DIRECTORY_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_REMOVE_DIRECTORY_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_GET_FILE_ATTRIBUTES_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_GET_FILE_ATTRIBUTES_EX_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_GET_FILE_ATTRIBUTES_EX_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_FIND_FIRST_FILE_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_FIND_FIRST_FILE_EX_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_FIND_FIRST_FILE_EX_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_MOVE_FILE_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_MOVE_FILE_EX_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_MOVE_FILE_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_COPY_FILE_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_COPY_FILE_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_REPLACE_FILE_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_SET_FILE_ATTRIBUTES_W: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL_SET_FILE_ATTRIBUTES_FROM_APP_W: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_NT_CREATE_FILE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_NT_OPEN_FILE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_NT_DELETE_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -201,13 +148,13 @@ impl Drop for HookGuard {
 struct RedirectionState {
     game_dir: PathBuf,
     rules: Vec<RuntimeRule>,
+    index: Option<HashMap<String, usize>>,
 }
 
 #[derive(Debug)]
 struct RuntimeRule {
     source: String,
     source_key: String,
-    source_child_key: String,
     target: String,
     target_namespace: WindowsNamespace,
     directory: bool,
@@ -332,6 +279,10 @@ impl RedirectionState {
             }
         }
 
+        Self::new(game_dir, rules)
+    }
+
+    fn new(game_dir: PathBuf, mut rules: Vec<RuntimeRule>) -> Self {
         rules.sort_by(|left, right| {
             right
                 .source
@@ -342,7 +293,20 @@ impl RedirectionState {
         let mut seen = HashSet::new();
         rules.retain(|rule| seen.insert(rule.source_key.clone()));
 
-        Self { game_dir, rules }
+        // A short contiguous scan wins for the usual handful of rules.
+        // Larger rule sets look up only exact paths and component ancestors.
+        let index = (rules.len() > 4).then(|| {
+            rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.source_key.clone(), i))
+                .collect()
+        });
+        Self {
+            game_dir,
+            rules,
+            index,
+        }
     }
 
     fn redirect_path(&self, requested: &str) -> Option<String> {
@@ -354,9 +318,17 @@ impl RedirectionState {
     }
 
     fn redirect_path_impl(&self, requested: &str, allow_relative: bool) -> Option<String> {
+        if self.rules.is_empty() {
+            return None;
+        }
         let (input_namespace, stripped) = split_windows_namespace(requested);
         let requested = if is_absolute_windows_path(&stripped) {
-            canonicalize_lexical_windows_path(&stripped)
+            let path = stripped.trim();
+            if simple_absolute(path) {
+                Cow::Borrowed(path)
+            } else {
+                Cow::Owned(canonicalize_lexical_windows_path(path))
+            }
         } else {
             if !allow_relative
                 || input_namespace != WindowsNamespace::None
@@ -364,32 +336,47 @@ impl RedirectionState {
             {
                 return None;
             }
-            canonicalize_lexical_windows_path(&self.game_dir.join(stripped).to_string_lossy())
+            Cow::Owned(canonicalize_lexical_windows_path(
+                &self.game_dir.join(stripped.as_ref()).to_string_lossy(),
+            ))
         };
-        let requested_key = requested.to_ascii_lowercase();
+        let rule = self.match_rule(&requested)?;
+        let namespace = if input_namespace == WindowsNamespace::None {
+            rule.target_namespace
+        } else {
+            input_namespace
+        };
+        let suffix = requested.get(rule.source.len()..)?;
+        if suffix.is_empty() {
+            Some(apply_windows_namespace(namespace, &rule.target))
+        } else {
+            Some(apply_windows_namespace(
+                namespace,
+                &format!("{}{suffix}", rule.target),
+            ))
+        }
+    }
 
-        for rule in &self.rules {
-            if requested_key == rule.source_key {
-                let namespace = if input_namespace == WindowsNamespace::None {
-                    rule.target_namespace
-                } else {
-                    input_namespace
-                };
-                return Some(apply_windows_namespace(namespace, &rule.target));
-            }
-
-            if rule.directory && requested_key.starts_with(&rule.source_child_key) {
-                let suffix = requested.get(rule.source.len()..)?;
-                let redirected = format!("{}{}", rule.target, suffix);
-                let namespace = if input_namespace == WindowsNamespace::None {
-                    rule.target_namespace
-                } else {
-                    input_namespace
-                };
-                return Some(apply_windows_namespace(namespace, &redirected));
+    fn match_rule(&self, path: &str) -> Option<&RuntimeRule> {
+        let Some(index) = &self.index else {
+            return self.rules.iter().find(|rule| {
+                path.get(..rule.source.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&rule.source))
+                    && (path.len() == rule.source.len()
+                        || rule.directory && path.as_bytes()[rule.source.len()] == b'\\')
+            });
+        };
+        let key = path.to_ascii_lowercase();
+        if let Some(&i) = index.get(key.as_str()) {
+            return Some(&self.rules[i]);
+        }
+        for (offset, _) in key.rmatch_indices('\\') {
+            if let Some(&i) = index.get(&key[..offset]) {
+                if self.rules[i].directory {
+                    return Some(&self.rules[i]);
+                }
             }
         }
-
         None
     }
 }
@@ -407,12 +394,10 @@ impl RuntimeRule {
         }
 
         let source_key = source.to_ascii_lowercase();
-        let source_child_key = format!("{source_key}\\");
 
         Some(Self {
             source,
             source_key,
-            source_child_key,
             target,
             target_namespace,
             directory,
@@ -520,28 +505,52 @@ fn resolve_configured_path(
     }
     Some((
         namespace,
-        canonicalize_lexical_windows_path(&game_dir.join(stripped).to_string_lossy()),
+        canonicalize_lexical_windows_path(&game_dir.join(stripped.as_ref()).to_string_lossy()),
     ))
 }
 
-fn split_windows_namespace(path: &str) -> (WindowsNamespace, String) {
-    let path = path.trim().replace('/', "\\");
-    let lower = path.to_ascii_lowercase();
+fn split_windows_namespace(path: &str) -> (WindowsNamespace, Cow<'_, str>) {
+    let path = path.trim();
+    let path = if path.contains('/') {
+        Cow::Owned(path.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(path)
+    };
+    let namespace = match path.as_bytes().get(..4) {
+        Some(br"\\?\") => WindowsNamespace::Extended,
+        Some(br"\??\") => WindowsNamespace::Nt,
+        _ => return (WindowsNamespace::None, path),
+    };
+    if path
+        .as_bytes()
+        .get(4..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"unc\"))
+    {
+        return (namespace, Cow::Owned(format!(r"\\{}", &path[8..])));
+    }
+    let inner = match path {
+        Cow::Borrowed(path) => Cow::Borrowed(&path[4..]),
+        Cow::Owned(mut path) => {
+            path.drain(..4);
+            Cow::Owned(path)
+        }
+    };
+    (namespace, inner)
+}
 
-    if lower.starts_with(r"\\?\unc\") {
-        return (WindowsNamespace::Extended, format!(r"\\{}", &path[8..]));
-    }
-    if lower.starts_with(r"\??\unc\") {
-        return (WindowsNamespace::Nt, format!(r"\\{}", &path[8..]));
-    }
-    if lower.starts_with(r"\\?\") {
-        return (WindowsNamespace::Extended, path[4..].to_string());
-    }
-    if lower.starts_with(r"\??\") {
-        return (WindowsNamespace::Nt, path[4..].to_string());
-    }
-
-    (WindowsNamespace::None, path)
+/// Here slash and namespace normalization are done. Skip allocating a
+/// component stack for ordinary paths, but keep the existing lexical fallbacks
+/// for roots, repeated separators, UNC, and dot/dot-dot components.
+fn simple_absolute(path: &str) -> bool {
+    let rest = if let Some(rest) = path.strip_prefix(r"\\") {
+        rest
+    } else if let Some(rest) = path.get(3..) {
+        rest
+    } else {
+        return false;
+    };
+    rest.split('\\')
+        .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 fn apply_windows_namespace(namespace: WindowsNamespace, path: &str) -> String {
@@ -680,99 +689,7 @@ unsafe fn install_file_hooks() -> usize {
         detour_create_file2_from_app_w,
         &ORIGINAL_CREATE_FILE2_FROM_APP_W
     );
-    kernel_hook!(
-        "CreateDirectoryW",
-        detour_create_directory_w,
-        &ORIGINAL_CREATE_DIRECTORY_W
-    );
-    kernel_hook!(
-        "CreateDirectoryFromAppW",
-        detour_create_directory_from_app_w,
-        &ORIGINAL_CREATE_DIRECTORY_FROM_APP_W
-    );
-    kernel_hook!(
-        "CreateDirectoryExW",
-        detour_create_directory_ex_w,
-        &ORIGINAL_CREATE_DIRECTORY_EX_W
-    );
-    kernel_hook!("DeleteFileW", detour_delete_file_w, &ORIGINAL_DELETE_FILE_W);
-    kernel_hook!(
-        "DeleteFileFromAppW",
-        detour_delete_file_from_app_w,
-        &ORIGINAL_DELETE_FILE_FROM_APP_W
-    );
-    kernel_hook!(
-        "RemoveDirectoryW",
-        detour_remove_directory_w,
-        &ORIGINAL_REMOVE_DIRECTORY_W
-    );
-    kernel_hook!(
-        "RemoveDirectoryFromAppW",
-        detour_remove_directory_from_app_w,
-        &ORIGINAL_REMOVE_DIRECTORY_FROM_APP_W
-    );
-    kernel_hook!(
-        "GetFileAttributesW",
-        detour_get_file_attributes_w,
-        &ORIGINAL_GET_FILE_ATTRIBUTES_W
-    );
-    kernel_hook!(
-        "GetFileAttributesExW",
-        detour_get_file_attributes_ex_w,
-        &ORIGINAL_GET_FILE_ATTRIBUTES_EX_W
-    );
-    kernel_hook!(
-        "GetFileAttributesExFromAppW",
-        detour_get_file_attributes_ex_from_app_w,
-        &ORIGINAL_GET_FILE_ATTRIBUTES_EX_FROM_APP_W
-    );
-    kernel_hook!(
-        "FindFirstFileW",
-        detour_find_first_file_w,
-        &ORIGINAL_FIND_FIRST_FILE_W
-    );
-    kernel_hook!(
-        "FindFirstFileExW",
-        detour_find_first_file_ex_w,
-        &ORIGINAL_FIND_FIRST_FILE_EX_W
-    );
-    kernel_hook!(
-        "FindFirstFileExFromAppW",
-        detour_find_first_file_ex_from_app_w,
-        &ORIGINAL_FIND_FIRST_FILE_EX_FROM_APP_W
-    );
-    kernel_hook!("MoveFileW", detour_move_file_w, &ORIGINAL_MOVE_FILE_W);
-    kernel_hook!(
-        "MoveFileExW",
-        detour_move_file_ex_w,
-        &ORIGINAL_MOVE_FILE_EX_W
-    );
-    kernel_hook!(
-        "MoveFileFromAppW",
-        detour_move_file_from_app_w,
-        &ORIGINAL_MOVE_FILE_FROM_APP_W
-    );
-    kernel_hook!("CopyFileW", detour_copy_file_w, &ORIGINAL_COPY_FILE_W);
-    kernel_hook!(
-        "CopyFileFromAppW",
-        detour_copy_file_from_app_w,
-        &ORIGINAL_COPY_FILE_FROM_APP_W
-    );
-    kernel_hook!(
-        "ReplaceFileW",
-        detour_replace_file_w,
-        &ORIGINAL_REPLACE_FILE_W
-    );
-    kernel_hook!(
-        "SetFileAttributesW",
-        detour_set_file_attributes_w,
-        &ORIGINAL_SET_FILE_ATTRIBUTES_W
-    );
-    kernel_hook!(
-        "SetFileAttributesFromAppW",
-        detour_set_file_attributes_from_app_w,
-        &ORIGINAL_SET_FILE_ATTRIBUTES_FROM_APP_W
-    );
+    installed += install_win32_path_routes();
 
     ntdll_hook!(
         "NtCreateFile",
@@ -900,7 +817,7 @@ fn prepare_redirect_parent(
         return;
     };
     let (_, target) = split_windows_namespace(&redirected.path);
-    let target = Path::new(&target);
+    let target = Path::new(target.as_ref());
     let Some(parent) = target.parent() else {
         return;
     };
@@ -944,7 +861,7 @@ fn path_kind_for_diagnostics(path: PCWSTR) -> &'static str {
     if trampoline == 0 || path.is_null() {
         return "unknown";
     }
-    let original: GetFileAttributesWFn = unsafe { mem::transmute(trampoline) };
+    let original: unsafe extern "system" fn(PCWSTR) -> u32 = unsafe { mem::transmute(trampoline) };
     let attributes = unsafe { original(path) };
     if attributes == u32::MAX {
         let error = unsafe { GetLastError() }.0;
@@ -1207,336 +1124,78 @@ unsafe extern "system" fn detour_create_file2_from_app_w(
     )
 }
 
-unsafe extern "system" fn detour_create_directory_w(
-    pathname: PCWSTR,
-    security_attributes: *const SECURITY_ATTRIBUTES,
-) -> BOOL {
-    let original: CreateDirectoryWFn =
-        mem::transmute(ORIGINAL_CREATE_DIRECTORY_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, pathname, security_attributes);
-    let redirected = redirect_pcwstr("CreateDirectoryW", pathname);
-    original(
-        redirected_pcwstr(pathname, redirected.as_ref()),
-        security_attributes,
-    )
+// The direct pass-through Win32 routes differ only in parameter layout and
+// diagnostic suffixes. Declare a signature once for the detour, trampoline,
+// and install table; leave create/open and NT-specific semantics explicit.
+macro_rules! win32_path_routes {
+    (@path_type $path:ident) => { PCWSTR };
+    ($(
+        $api:literal => $slot:ident, $detour:ident
+        ($($path:ident : $suffix:literal),+ $(; $($arg:ident : $ty:ty),+)?)
+        -> $result:ty;
+    )+) => {
+        $(
+            static $slot: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "system" fn $detour($($path: PCWSTR),+ $(, $($arg: $ty),+)?) -> $result {
+                let original: unsafe extern "system" fn(
+                    $(win32_path_routes!(@path_type $path)),+ $(, $($ty),+)?
+                ) -> $result = mem::transmute($slot.load(Ordering::Acquire));
+                guard_or_call_original!(original, $($path),+ $(, $($arg),+)?);
+                $(
+                    let $path = ($path, redirect_pcwstr(concat!($api,$suffix), $path));
+                )+
+                original($(redirected_pcwstr($path.0, $path.1.as_ref())),+ $(, $($arg),+)?)
+            }
+        )+
+        unsafe fn install_win32_path_routes() -> usize {
+            0 $(+ hook_kernel_export(s!($api), $api, $detour as *mut c_void, &$slot) as usize)+
+        }
+    };
 }
 
-unsafe extern "system" fn detour_create_directory_from_app_w(
-    pathname: PCWSTR,
-    security_attributes: *const SECURITY_ATTRIBUTES,
-) -> BOOL {
-    let original: CreateDirectoryWFn =
-        mem::transmute(ORIGINAL_CREATE_DIRECTORY_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, pathname, security_attributes);
-    let redirected = redirect_pcwstr("CreateDirectoryFromAppW", pathname);
-    original(
-        redirected_pcwstr(pathname, redirected.as_ref()),
-        security_attributes,
-    )
-}
-
-unsafe extern "system" fn detour_create_directory_ex_w(
-    template_directory: PCWSTR,
-    new_directory: PCWSTR,
-    security_attributes: *const SECURITY_ATTRIBUTES,
-) -> BOOL {
-    let original: CreateDirectoryExWFn =
-        mem::transmute(ORIGINAL_CREATE_DIRECTORY_EX_W.load(Ordering::Acquire));
-    guard_or_call_original!(
-        original,
-        template_directory,
-        new_directory,
-        security_attributes
-    );
-    let redirected_template = redirect_pcwstr("CreateDirectoryExW.template", template_directory);
-    let redirected_new = redirect_pcwstr("CreateDirectoryExW.new", new_directory);
-    original(
-        redirected_pcwstr(template_directory, redirected_template.as_ref()),
-        redirected_pcwstr(new_directory, redirected_new.as_ref()),
-        security_attributes,
-    )
-}
-
-unsafe extern "system" fn detour_delete_file_w(filename: PCWSTR) -> BOOL {
-    let original: DeleteFileWFn = mem::transmute(ORIGINAL_DELETE_FILE_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename);
-    let redirected = redirect_pcwstr("DeleteFileW", filename);
-    original(redirected_pcwstr(filename, redirected.as_ref()))
-}
-
-unsafe extern "system" fn detour_delete_file_from_app_w(filename: PCWSTR) -> BOOL {
-    let original: DeleteFileWFn =
-        mem::transmute(ORIGINAL_DELETE_FILE_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename);
-    let redirected = redirect_pcwstr("DeleteFileFromAppW", filename);
-    original(redirected_pcwstr(filename, redirected.as_ref()))
-}
-
-unsafe extern "system" fn detour_remove_directory_w(pathname: PCWSTR) -> BOOL {
-    let original: RemoveDirectoryWFn =
-        mem::transmute(ORIGINAL_REMOVE_DIRECTORY_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, pathname);
-    let redirected = redirect_pcwstr("RemoveDirectoryW", pathname);
-    original(redirected_pcwstr(pathname, redirected.as_ref()))
-}
-
-unsafe extern "system" fn detour_remove_directory_from_app_w(pathname: PCWSTR) -> BOOL {
-    let original: RemoveDirectoryWFn =
-        mem::transmute(ORIGINAL_REMOVE_DIRECTORY_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, pathname);
-    let redirected = redirect_pcwstr("RemoveDirectoryFromAppW", pathname);
-    original(redirected_pcwstr(pathname, redirected.as_ref()))
-}
-
-unsafe extern "system" fn detour_get_file_attributes_w(filename: PCWSTR) -> u32 {
-    let original: GetFileAttributesWFn =
-        mem::transmute(ORIGINAL_GET_FILE_ATTRIBUTES_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename);
-    let redirected = redirect_pcwstr("GetFileAttributesW", filename);
-    original(redirected_pcwstr(filename, redirected.as_ref()))
-}
-
-unsafe extern "system" fn detour_get_file_attributes_ex_w(
-    filename: PCWSTR,
-    info_level_id: GET_FILEEX_INFO_LEVELS,
-    file_information: *mut c_void,
-) -> BOOL {
-    let original: GetFileAttributesExWFn =
-        mem::transmute(ORIGINAL_GET_FILE_ATTRIBUTES_EX_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename, info_level_id, file_information);
-    let redirected = redirect_pcwstr("GetFileAttributesExW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        info_level_id,
-        file_information,
-    )
-}
-
-unsafe extern "system" fn detour_get_file_attributes_ex_from_app_w(
-    filename: PCWSTR,
-    info_level_id: GET_FILEEX_INFO_LEVELS,
-    file_information: *mut c_void,
-) -> BOOL {
-    let original: GetFileAttributesExWFn =
-        mem::transmute(ORIGINAL_GET_FILE_ATTRIBUTES_EX_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename, info_level_id, file_information);
-    let redirected = redirect_pcwstr("GetFileAttributesExFromAppW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        info_level_id,
-        file_information,
-    )
-}
-
-unsafe extern "system" fn detour_find_first_file_w(
-    filename: PCWSTR,
-    find_file_data: *mut c_void,
-) -> HANDLE {
-    let original: FindFirstFileWFn =
-        mem::transmute(ORIGINAL_FIND_FIRST_FILE_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename, find_file_data);
-    let redirected = redirect_pcwstr("FindFirstFileW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        find_file_data,
-    )
-}
-
-unsafe extern "system" fn detour_find_first_file_ex_w(
-    filename: PCWSTR,
-    info_level_id: FINDEX_INFO_LEVELS,
-    find_file_data: *mut c_void,
-    search_op: FINDEX_SEARCH_OPS,
-    search_filter: *const c_void,
-    additional_flags: FIND_FIRST_EX_FLAGS,
-) -> HANDLE {
-    let original: FindFirstFileExWFn =
-        mem::transmute(ORIGINAL_FIND_FIRST_FILE_EX_W.load(Ordering::Acquire));
-    guard_or_call_original!(
-        original,
-        filename,
-        info_level_id,
-        find_file_data,
-        search_op,
-        search_filter,
-        additional_flags
-    );
-    let redirected = redirect_pcwstr("FindFirstFileExW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        info_level_id,
-        find_file_data,
-        search_op,
-        search_filter,
-        additional_flags,
-    )
-}
-
-unsafe extern "system" fn detour_find_first_file_ex_from_app_w(
-    filename: PCWSTR,
-    info_level_id: FINDEX_INFO_LEVELS,
-    find_file_data: *mut c_void,
-    search_op: FINDEX_SEARCH_OPS,
-    search_filter: *const c_void,
-    additional_flags: u32,
-) -> HANDLE {
-    let original: FindFirstFileExFromAppWFn =
-        mem::transmute(ORIGINAL_FIND_FIRST_FILE_EX_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(
-        original,
-        filename,
-        info_level_id,
-        find_file_data,
-        search_op,
-        search_filter,
-        additional_flags
-    );
-    let redirected = redirect_pcwstr("FindFirstFileExFromAppW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        info_level_id,
-        find_file_data,
-        search_op,
-        search_filter,
-        additional_flags,
-    )
-}
-
-unsafe extern "system" fn detour_move_file_w(
-    existing_filename: PCWSTR,
-    new_filename: PCWSTR,
-) -> BOOL {
-    let original: MoveFileWFn = mem::transmute(ORIGINAL_MOVE_FILE_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, existing_filename, new_filename);
-    let redirected_existing = redirect_pcwstr("MoveFileW.source", existing_filename);
-    let redirected_new = redirect_pcwstr("MoveFileW.target", new_filename);
-    original(
-        redirected_pcwstr(existing_filename, redirected_existing.as_ref()),
-        redirected_pcwstr(new_filename, redirected_new.as_ref()),
-    )
-}
-
-unsafe extern "system" fn detour_move_file_ex_w(
-    existing_filename: PCWSTR,
-    new_filename: PCWSTR,
-    flags: MOVE_FILE_FLAGS,
-) -> BOOL {
-    let original: MoveFileExWFn = mem::transmute(ORIGINAL_MOVE_FILE_EX_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, existing_filename, new_filename, flags);
-    let redirected_existing = redirect_pcwstr("MoveFileExW.source", existing_filename);
-    let redirected_new = redirect_pcwstr("MoveFileExW.target", new_filename);
-    original(
-        redirected_pcwstr(existing_filename, redirected_existing.as_ref()),
-        redirected_pcwstr(new_filename, redirected_new.as_ref()),
-        flags,
-    )
-}
-
-unsafe extern "system" fn detour_move_file_from_app_w(
-    existing_filename: PCWSTR,
-    new_filename: PCWSTR,
-) -> BOOL {
-    let original: MoveFileFromAppWFn =
-        mem::transmute(ORIGINAL_MOVE_FILE_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, existing_filename, new_filename);
-    let redirected_existing = redirect_pcwstr("MoveFileFromAppW.source", existing_filename);
-    let redirected_new = redirect_pcwstr("MoveFileFromAppW.target", new_filename);
-    original(
-        redirected_pcwstr(existing_filename, redirected_existing.as_ref()),
-        redirected_pcwstr(new_filename, redirected_new.as_ref()),
-    )
-}
-
-unsafe extern "system" fn detour_copy_file_w(
-    existing_filename: PCWSTR,
-    new_filename: PCWSTR,
-    fail_if_exists: BOOL,
-) -> BOOL {
-    let original: CopyFileWFn = mem::transmute(ORIGINAL_COPY_FILE_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, existing_filename, new_filename, fail_if_exists);
-    let redirected_existing = redirect_pcwstr("CopyFileW.source", existing_filename);
-    let redirected_new = redirect_pcwstr("CopyFileW.target", new_filename);
-    original(
-        redirected_pcwstr(existing_filename, redirected_existing.as_ref()),
-        redirected_pcwstr(new_filename, redirected_new.as_ref()),
-        fail_if_exists,
-    )
-}
-
-unsafe extern "system" fn detour_copy_file_from_app_w(
-    existing_filename: PCWSTR,
-    new_filename: PCWSTR,
-    fail_if_exists: BOOL,
-) -> BOOL {
-    let original: CopyFileWFn =
-        mem::transmute(ORIGINAL_COPY_FILE_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, existing_filename, new_filename, fail_if_exists);
-    let redirected_existing = redirect_pcwstr("CopyFileFromAppW.source", existing_filename);
-    let redirected_new = redirect_pcwstr("CopyFileFromAppW.target", new_filename);
-    original(
-        redirected_pcwstr(existing_filename, redirected_existing.as_ref()),
-        redirected_pcwstr(new_filename, redirected_new.as_ref()),
-        fail_if_exists,
-    )
-}
-
-unsafe extern "system" fn detour_replace_file_w(
-    replaced_file: PCWSTR,
-    replacement_file: PCWSTR,
-    backup_file: PCWSTR,
-    replace_flags: u32,
-    exclude: *mut c_void,
-    reserved: *mut c_void,
-) -> BOOL {
-    let original: ReplaceFileWFn = mem::transmute(ORIGINAL_REPLACE_FILE_W.load(Ordering::Acquire));
-    guard_or_call_original!(
-        original,
-        replaced_file,
-        replacement_file,
-        backup_file,
-        replace_flags,
-        exclude,
-        reserved
-    );
-    let redirected_replaced = redirect_pcwstr("ReplaceFileW.replaced", replaced_file);
-    let redirected_replacement = redirect_pcwstr("ReplaceFileW.replacement", replacement_file);
-    let redirected_backup = redirect_pcwstr("ReplaceFileW.backup", backup_file);
-    original(
-        redirected_pcwstr(replaced_file, redirected_replaced.as_ref()),
-        redirected_pcwstr(replacement_file, redirected_replacement.as_ref()),
-        redirected_pcwstr(backup_file, redirected_backup.as_ref()),
-        replace_flags,
-        exclude,
-        reserved,
-    )
-}
-
-unsafe extern "system" fn detour_set_file_attributes_w(
-    filename: PCWSTR,
-    file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
-) -> BOOL {
-    let original: SetFileAttributesWFn =
-        mem::transmute(ORIGINAL_SET_FILE_ATTRIBUTES_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename, file_attributes);
-    let redirected = redirect_pcwstr("SetFileAttributesW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        file_attributes,
-    )
-}
-
-unsafe extern "system" fn detour_set_file_attributes_from_app_w(
-    filename: PCWSTR,
-    file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
-) -> BOOL {
-    let original: SetFileAttributesWFn =
-        mem::transmute(ORIGINAL_SET_FILE_ATTRIBUTES_FROM_APP_W.load(Ordering::Acquire));
-    guard_or_call_original!(original, filename, file_attributes);
-    let redirected = redirect_pcwstr("SetFileAttributesFromAppW", filename);
-    original(
-        redirected_pcwstr(filename, redirected.as_ref()),
-        file_attributes,
-    )
+win32_path_routes! {
+    "CreateDirectoryW" => ORIGINAL_CREATE_DIRECTORY_W, detour_create_directory_w
+        (pathname: ""; security_attributes: *const SECURITY_ATTRIBUTES) -> BOOL;
+    "CreateDirectoryFromAppW" => ORIGINAL_CREATE_DIRECTORY_FROM_APP_W, detour_create_directory_from_app_w
+        (pathname: ""; security_attributes: *const SECURITY_ATTRIBUTES) -> BOOL;
+    "CreateDirectoryExW" => ORIGINAL_CREATE_DIRECTORY_EX_W, detour_create_directory_ex_w
+        (template_directory: ".template", new_directory: ".new"; security_attributes: *const SECURITY_ATTRIBUTES) -> BOOL;
+    "DeleteFileW" => ORIGINAL_DELETE_FILE_W, detour_delete_file_w
+        (filename: "") -> BOOL;
+    "DeleteFileFromAppW" => ORIGINAL_DELETE_FILE_FROM_APP_W, detour_delete_file_from_app_w
+        (filename: "") -> BOOL;
+    "RemoveDirectoryW" => ORIGINAL_REMOVE_DIRECTORY_W, detour_remove_directory_w
+        (pathname: "") -> BOOL;
+    "RemoveDirectoryFromAppW" => ORIGINAL_REMOVE_DIRECTORY_FROM_APP_W, detour_remove_directory_from_app_w
+        (pathname: "") -> BOOL;
+    "GetFileAttributesW" => ORIGINAL_GET_FILE_ATTRIBUTES_W, detour_get_file_attributes_w
+        (filename: "") -> u32;
+    "GetFileAttributesExW" => ORIGINAL_GET_FILE_ATTRIBUTES_EX_W, detour_get_file_attributes_ex_w
+        (filename: ""; info_level: GET_FILEEX_INFO_LEVELS, file_information: *mut c_void) -> BOOL;
+    "GetFileAttributesExFromAppW" => ORIGINAL_GET_FILE_ATTRIBUTES_EX_FROM_APP_W, detour_get_file_attributes_ex_from_app_w
+        (filename: ""; info_level: GET_FILEEX_INFO_LEVELS, file_information: *mut c_void) -> BOOL;
+    "FindFirstFileW" => ORIGINAL_FIND_FIRST_FILE_W, detour_find_first_file_w
+        (filename: ""; find_file_data: *mut c_void) -> HANDLE;
+    "FindFirstFileExW" => ORIGINAL_FIND_FIRST_FILE_EX_W, detour_find_first_file_ex_w
+        (filename: ""; info_level: FINDEX_INFO_LEVELS, find_file_data: *mut c_void, search_op: FINDEX_SEARCH_OPS, search_filter: *const c_void, additional_flags: FIND_FIRST_EX_FLAGS) -> HANDLE;
+    "FindFirstFileExFromAppW" => ORIGINAL_FIND_FIRST_FILE_EX_FROM_APP_W, detour_find_first_file_ex_from_app_w
+        (filename: ""; info_level: FINDEX_INFO_LEVELS, find_file_data: *mut c_void, search_op: FINDEX_SEARCH_OPS, search_filter: *const c_void, additional_flags: u32) -> HANDLE;
+    "MoveFileW" => ORIGINAL_MOVE_FILE_W, detour_move_file_w
+        (source: ".source", target: ".target") -> BOOL;
+    "MoveFileExW" => ORIGINAL_MOVE_FILE_EX_W, detour_move_file_ex_w
+        (source: ".source", target: ".target"; flags: MOVE_FILE_FLAGS) -> BOOL;
+    "MoveFileFromAppW" => ORIGINAL_MOVE_FILE_FROM_APP_W, detour_move_file_from_app_w
+        (source: ".source", target: ".target") -> BOOL;
+    "CopyFileW" => ORIGINAL_COPY_FILE_W, detour_copy_file_w
+        (source: ".source", target: ".target"; fail_if_exists: BOOL) -> BOOL;
+    "CopyFileFromAppW" => ORIGINAL_COPY_FILE_FROM_APP_W, detour_copy_file_from_app_w
+        (source: ".source", target: ".target"; fail_if_exists: BOOL) -> BOOL;
+    "ReplaceFileW" => ORIGINAL_REPLACE_FILE_W, detour_replace_file_w
+        (replaced: ".replaced", replacement: ".replacement", backup: ".backup"; replace_flags: u32, exclude: *mut c_void, reserved: *mut c_void) -> BOOL;
+    "SetFileAttributesW" => ORIGINAL_SET_FILE_ATTRIBUTES_W, detour_set_file_attributes_w
+        (filename: ""; file_attributes: FILE_FLAGS_AND_ATTRIBUTES) -> BOOL;
+    "SetFileAttributesFromAppW" => ORIGINAL_SET_FILE_ATTRIBUTES_FROM_APP_W, detour_set_file_attributes_from_app_w
+        (filename: ""; file_attributes: FILE_FLAGS_AND_ATTRIBUTES) -> BOOL;
 }
 
 unsafe extern "system" fn detour_nt_create_file(
@@ -1870,15 +1529,11 @@ mod tests {
     }
 
     fn state_with_rule(source: &str, target: &str) -> RedirectionState {
-        let mut rules = vec![
+        let rules = vec![
             RuntimeRule::from_config(Path::new(r"C:\Games\Minecraft"), source, target, true)
                 .unwrap(),
         ];
-        rules.sort_by(|left, right| right.source.len().cmp(&left.source.len()));
-        RedirectionState {
-            game_dir: PathBuf::from(r"C:\Games\Minecraft"),
-            rules,
-        }
+        RedirectionState::new(PathBuf::from(r"C:\Games\Minecraft"), rules)
     }
 
     #[test]
@@ -1970,7 +1625,7 @@ mod tests {
 
     #[test]
     fn longest_rule_wins_for_overlapping_sources() {
-        let mut rules = vec![
+        let rules = vec![
             RuntimeRule::from_config(
                 Path::new(r"C:\Games\Minecraft"),
                 r"C:\Games\Minecraft\data",
@@ -1986,14 +1641,66 @@ mod tests {
             )
             .unwrap(),
         ];
-        rules.sort_by(|left, right| right.source.len().cmp(&left.source.len()));
-        let state = RedirectionState {
-            game_dir: PathBuf::from(r"C:\Games\Minecraft"),
-            rules,
-        };
+        let state = RedirectionState::new(PathBuf::from(r"C:\Games\Minecraft"), rules);
         assert_eq!(
             state.redirect_path(r"C:\Games\Minecraft\data\skin_packs\vanilla\skins.json"),
             Some(r"C:\Specific\skins.json".to_string())
+        );
+    }
+
+    #[test]
+    fn indexed_and_linear_routes_are_identical_for_overlapping_and_mixed_paths() {
+        let root = PathBuf::from(r"C:\Base");
+        let mut rules = vec![
+            (r"C:\Base\游戏", r"C:\One", true),
+            (r"C:\Base\游戏\cache", r"C:\Two", false),
+            (r"C:\Base\游戏\cache\packs", r"\\?\C:\Three", true),
+            (r"C:\base\游戏\CACHE\PACKS", r"C:\IgnoreDuplicate", true),
+            (r"\\server\share\packs", r"\\mirror\share\mods", true),
+            (r"F:\", r"C:\DriveRoot", true),
+        ];
+        let mut extra = Vec::new();
+        for n in 0..27 {
+            extra.push(format!(r"C:\Base\游戏\Extra{n:03}"));
+        }
+        rules.extend(extra.iter().map(|p| (p.as_str(), r"D:\Extra", true)));
+        let mut state = RedirectionState::new(
+            root.clone(),
+            rules
+                .into_iter()
+                .map(|(from, to, directory)| {
+                    RuntimeRule::from_config(&root, from, to, directory).unwrap()
+                })
+                .collect(),
+        );
+        let index = state.index.take().unwrap();
+        let inputs = [
+            r"C:\BASE\游戏\CACHE",
+            r"C:\Base\游戏\Cache\item.json",
+            r"C:\Base\游戏\cache\packs\asset.png",
+            r"\\?\C:\Base\游戏\X\..\cache\packs\.\asset.png",
+            r"\??\UNC\Server\Share\Packs\item.json",
+            r" 游戏/cache/packs/../caves.xml ",
+            r"\??\C:\Base\\游戏\asset",
+            r"F:\",
+            r"F:\Game\data.bin",
+            r"\\Server\Share\packs-not\item.json",
+            r"C:\base\游戏\x",
+            r"C:drive-relative",
+            r"\root-relative",
+            r"\\?\c:\BASE\游戏Extra\unknown.dat",
+        ];
+        let linear = inputs
+            .iter()
+            .map(|p| (state.redirect_path(p), state.redirect_absolute_path(p)))
+            .collect::<Vec<_>>();
+        state.index = Some(index);
+        assert_eq!(
+            linear,
+            inputs
+                .iter()
+                .map(|p| (state.redirect_path(p), state.redirect_absolute_path(p)))
+                .collect::<Vec<_>>()
         );
     }
 
