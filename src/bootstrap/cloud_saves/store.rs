@@ -169,10 +169,6 @@ impl Store {
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn quota_bytes(&self) -> u64 {
         self.quota_bytes
     }

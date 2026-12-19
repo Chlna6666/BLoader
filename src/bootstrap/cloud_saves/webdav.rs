@@ -32,6 +32,13 @@ pub struct WebDavBackend {
     created_dirs: Mutex<HashSet<String>>,
 }
 
+impl Drop for WebDavBackend {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.authorization.zeroize();
+    }
+}
+
 impl std::fmt::Debug for WebDavBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebDavBackend")
@@ -403,6 +410,19 @@ impl WebDavBackend {
             }
         }
         Ok(used)
+    }
+
+    pub(super) fn probe(&self) -> Result<(), StoreError> {
+        let response = self.send_raw(
+            "PROPFIND", "", true,
+            &[("Depth", "0".into()), ("Content-Type", "application/xml; charset=utf-8".into())],
+            Some(PROPFIND_BODY.as_bytes()), MAX_PROPFIND_BYTES,
+        )?;
+        if matches!(response.status, 200 | 207) {
+            Ok(())
+        } else {
+            Err(io_error(format!("WebDAV connection returned HTTP {}", response.status)))
+        }
     }
 
     pub fn ensure_ready(&self) -> Result<(), StoreError> {

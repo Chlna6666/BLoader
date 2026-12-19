@@ -123,12 +123,6 @@ pub struct Config {
     #[serde(default = "default_custom_cloud_saves_s3_prefix")]
     pub custom_cloud_saves_s3_prefix: String,
 
-    #[serde(default)]
-    pub custom_cloud_saves_s3_access_key: String,
-
-    #[serde(default)]
-    pub custom_cloud_saves_s3_secret_key: String,
-
     #[serde(default = "default_true")]
     pub custom_cloud_saves_s3_path_style: bool,
 
@@ -138,10 +132,7 @@ pub struct Config {
     pub custom_cloud_saves_webdav_endpoint: String,
 
     #[serde(default)]
-    pub custom_cloud_saves_webdav_username: String,
-
-    #[serde(default)]
-    pub custom_cloud_saves_webdav_password: String,
+    pub custom_cloud_saves_credential: String,
 
     #[serde(default = "default_custom_cloud_saves_webdav_prefix")]
     pub custom_cloud_saves_webdav_prefix: String,
@@ -238,12 +229,9 @@ impl Default for Config {
             custom_cloud_saves_s3_bucket: String::new(),
             custom_cloud_saves_s3_region: default_custom_cloud_saves_s3_region(),
             custom_cloud_saves_s3_prefix: default_custom_cloud_saves_s3_prefix(),
-            custom_cloud_saves_s3_access_key: String::new(),
-            custom_cloud_saves_s3_secret_key: String::new(),
             custom_cloud_saves_s3_path_style: true,
             custom_cloud_saves_webdav_endpoint: String::new(),
-            custom_cloud_saves_webdav_username: String::new(),
-            custom_cloud_saves_webdav_password: String::new(),
+            custom_cloud_saves_credential: String::new(),
             custom_cloud_saves_webdav_prefix: default_custom_cloud_saves_webdav_prefix(),
             custom_cloud_saves_isolate_users: true,
         }
@@ -490,8 +478,6 @@ mod tests {
         assert_eq!(config.custom_cloud_saves_s3_prefix, "bloader");
         assert!(config.custom_cloud_saves_s3_path_style);
         assert!(config.custom_cloud_saves_webdav_endpoint.is_empty());
-        assert!(config.custom_cloud_saves_webdav_username.is_empty());
-        assert!(config.custom_cloud_saves_webdav_password.is_empty());
         assert_eq!(config.custom_cloud_saves_webdav_prefix, "bloader");
         assert_eq!(config.file_redirections.len(), 1);
         assert_eq!(config.mods, vec!["mods/example.dll"]);

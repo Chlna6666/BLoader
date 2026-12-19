@@ -69,3 +69,18 @@ pub fn show_native_load_success(title: &str, message: &str) {
         );
     }
 }
+
+pub(crate) fn cloud_storage_unavailable() {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if SHOWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("cloud-save-notice".into()).spawn(|| {
+        let title = HSTRING::from("BLoader · 无法连接云存档");
+        let message = HSTRING::from("自定义云存档暂时不可用。请检查网络或同步文件夹，并在启动器的「云存档设置」中确认连接和已保存的凭据。");
+        unsafe {
+            let _ = MessageBoxW(None, PCWSTR(message.as_ptr()), PCWSTR(title.as_ptr()),
+                MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING);
+        }
+    });
+}

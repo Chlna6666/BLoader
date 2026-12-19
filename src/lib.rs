@@ -445,7 +445,7 @@ const POST_OEP_RUNTIME_IO_DELAY_MS: u64 = 1_500;
 const POST_OEP_MAINTENANCE_GRACE_MS: u64 = 3_000;
 
 fn schedule_startup_maintenance(logs: Option<std::path::PathBuf>, refresh_capes: bool) {
-    if logs.is_none() && !refresh_capes {
+    if logs.is_none() && !refresh_capes && !crate::bootstrap::cloud_saves::enabled() {
         return;
     }
     if let Err(error) = thread::Builder::new()
@@ -462,6 +462,7 @@ fn schedule_startup_maintenance(logs: Option<std::path::PathBuf>, refresh_capes:
                 return;
             }
             crate::bootstrap::runtime_ready::wait_until_oep_delay(POST_OEP_MAINTENANCE_GRACE_MS);
+            crate::bootstrap::cloud_saves::check_connection();
             if refresh_capes {
                 crate::cosmetics::refresh_community_after_startup();
             }

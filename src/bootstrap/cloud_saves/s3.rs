@@ -55,6 +55,7 @@ unsafe extern "system" {
         accept: *const *const u16,
         flags: u32,
     ) -> *mut c_void;
+    fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, size: u32) -> i32;
     fn WinHttpSetTimeouts(
         handle: *mut c_void,
         resolve: i32,
@@ -133,11 +134,10 @@ impl Endpoint {
         let Some((scheme, rest)) = raw.split_once("://") else {
             return Err(io_error("S3 endpoint must start with http:// or https://"));
         };
-        let https = match scheme.to_ascii_lowercase().as_str() {
-            "http" => false,
-            "https" => true,
-            _ => return Err(io_error("S3 endpoint scheme must be http or https")),
-        };
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(io_error("Cloud storage requires HTTPS"));
+        }
+        let https = true;
         if rest.contains('?') || rest.contains('#') || rest.contains('@') || rest.trim().is_empty() {
             return Err(io_error("S3 endpoint contains unsupported characters"));
         }
@@ -253,6 +253,11 @@ impl Endpoint {
                 ),
                 "open request",
             )?;
+            // WINHTTP_OPTION_DISABLE_FEATURE: never redirect signed requests or negotiate Windows logins.
+            let disabled: u32 = 2 | 4;
+            if WinHttpSetOption(request.0, 63, (&disabled as *const u32).cast(), 4) == 0 {
+                return Err(io_error("Cannot enforce cloud request policy"));
+            }
             let header_len = if header_block.is_empty() {
                 0
             } else {
@@ -344,6 +349,14 @@ pub struct S3Backend {
     secret_key: String,
     path_style: bool,
     quota_bytes: u64,
+}
+
+impl Drop for S3Backend {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_key.zeroize();
+        self.secret_key.zeroize();
+    }
 }
 
 impl std::fmt::Debug for S3Backend {
@@ -682,6 +695,16 @@ impl S3Backend {
             }
         }
         Ok(used)
+    }
+
+    pub(super) fn probe(&self) -> Result<(), StoreError> {
+        let response = self.send("GET", None, &[
+            ("list-type", "2"), ("prefix", self.base_prefix.as_str()), ("max-keys", "1"),
+        ], None, MAX_META_BYTES)?;
+        if response.status != 200 {
+            return Err(io_error(format!("S3 connection returned HTTP {}", response.status)));
+        }
+        parse_list_response(&response.body).map(|_| ())
     }
 
     pub fn ensure_ready(&self) -> Result<(), StoreError> {
@@ -1028,12 +1051,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endpoint_parsing_supports_http_and_https_ports() {
-        let local = Endpoint::parse("http://127.0.0.1:9000").unwrap();
-        assert!(!local.https);
-        assert_eq!(local.host, "127.0.0.1");
-        assert_eq!(local.port, 9000);
-        assert_eq!(local.host_header("127.0.0.1"), "127.0.0.1:9000");
+    fn endpoint_requires_https() {
+        assert!(Endpoint::parse("http://127.0.0.1:9000").is_err());
         let remote = Endpoint::parse("https://s3.example.com/base/").unwrap();
         assert!(remote.https);
         assert_eq!(remote.port, 443);

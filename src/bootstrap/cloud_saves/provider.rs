@@ -304,6 +304,8 @@ fn build_vtable() -> XGameSaveVtable {
 // ---------------------------------------------------------------------------
 
 struct InitContext {
+    config_id: String,
+    user_key: String,
     provider: Option<*mut c_void>,
     claimed: bool,
 }
@@ -323,8 +325,15 @@ unsafe extern "system" fn init_provider(
     match operation {
         XAsyncOp::Begin => unsafe { xasync::schedule(provider_data.async_block, 0) },
         XAsyncOp::DoWork => {
-            let required = mem::size_of::<*mut c_void>();
-            unsafe { xasync::complete(provider_data.async_block, S_OK, required) };
+            let context = unsafe { &mut *context };
+            let (status, size) = match create_provider(&context.config_id, &context.user_key) {
+                Ok(provider) => {
+                    context.provider = Some(provider);
+                    (S_OK, mem::size_of::<*mut c_void>())
+                }
+                Err(status) => (status, 0),
+            };
+            unsafe { xasync::complete(provider_data.async_block, status, size) };
             S_OK
         }
         XAsyncOp::GetResult => {
@@ -390,14 +399,18 @@ fn resolve_user_key(requesting_user: *mut c_void) -> String {
     "default".to_string()
 }
 
-fn create_provider(config_id: &str, requesting_user: *mut c_void) -> Result<*mut c_void, HResult> {
-    let user_key = resolve_user_key(requesting_user);
-    let store = super::store_for_config(config_id, &user_key).map_err(|error| error.hresult())?;
-    store.ensure_ready().map_err(|error| error.hresult())?;
-    let root = store.root().to_path_buf();
+fn create_provider(config_id: &str, user_key: &str) -> Result<*mut c_void, HResult> {
+    let store = super::store_for_config(config_id, user_key)
+        .and_then(|store| {
+            store.ensure_ready()?;
+            Ok(store)
+        })
+        .map_err(|error| {
+            crate::platform::error_dialog::cloud_storage_unavailable();
+            error.hresult()
+        })?;
     super::log(&format!(
-        "InitializeProvider config={config_id} root={} quota={} bytes",
-        root.display(),
+        "InitializeProvider quota={} bytes",
         store.quota_bytes()
     ));
     Ok(register_handle(
@@ -428,7 +441,7 @@ unsafe extern "system" fn initialize_provider(
         Err(status) => return status,
     };
     super::log(&format!("InitializeProvider sync_on_demand={sync_on_demand}"));
-    match create_provider(&config_id, requesting_user) {
+    match create_provider(&config_id, &resolve_user_key(requesting_user)) {
         Ok(raw) => {
             unsafe {
                 provider.write(raw);
@@ -457,12 +470,11 @@ unsafe extern "system" fn initialize_provider_async(
     super::log(&format!(
         "InitializeProviderAsync sync_on_demand={sync_on_demand}"
     ));
-    let provider = match create_provider(&config_id, requesting_user) {
-        Ok(raw) => raw,
-        Err(status) => return status,
-    };
+    // The caller owns the XUser handle. Only move the resolved identity to DoWork.
     let context = Box::into_raw(Box::new(InitContext {
-        provider: Some(provider),
+        config_id,
+        user_key: resolve_user_key(requesting_user),
+        provider: None,
         claimed: false,
     }));
     let status = unsafe {
@@ -475,7 +487,6 @@ unsafe extern "system" fn initialize_provider_async(
         )
     };
     if status < 0 {
-        unregister_handle::<ProviderHandle>(&PROVIDERS, provider);
         unsafe {
             drop(Box::from_raw(context));
         }
@@ -1604,6 +1615,7 @@ static ID_FILES_FOLDER_ASYNC: u8 = 0x16;
 const NAME_FILES_FOLDER_ASYNC: &[u8] = b"XGameSaveFilesGetFolderWithUiAsync\0";
 
 struct FolderContext {
+    path: std::path::PathBuf,
     folder: Vec<u8>,
     hr: HResult,
 }
@@ -1624,9 +1636,13 @@ unsafe extern "system" fn folder_provider(
         XAsyncOp::Begin => unsafe { xasync::schedule(provider_data.async_block, 0) },
         XAsyncOp::DoWork => {
             let context = unsafe { &mut *context };
-            let required = context.folder.len();
+            if std::fs::create_dir_all(&context.path).is_err() {
+                context.hr = E_FAIL;
+                crate::platform::error_dialog::cloud_storage_unavailable();
+            }
+            let required = if context.hr == S_OK { context.folder.len() } else { 0 };
             unsafe {
-                xasync::complete(provider_data.async_block, S_OK, required);
+                xasync::complete(provider_data.async_block, context.hr, required);
             }
             S_OK
         }
@@ -1662,7 +1678,7 @@ unsafe extern "system" fn folder_provider(
 
 unsafe extern "system" fn files_get_folder_with_ui_async(
     _interface: *mut c_void,
-    _requesting_user: *mut c_void,
+    requesting_user: *mut c_void,
     configuration_id: *const c_char,
     async_block: *mut XAsyncBlock,
 ) -> HResult {
@@ -1674,17 +1690,14 @@ unsafe extern "system" fn files_get_folder_with_ui_async(
         Ok(None) => "default".to_string(),
         Err(status) => return status,
     };
-    let folder = super::files_folder_for_config(&config_id);
-    if let Err(error) = std::fs::create_dir_all(&folder) {
-        super::log(&format!(
-            "XGameSaveFiles folder create failed root={} error={error}",
-            folder.display()
-        ));
-        return E_FAIL;
-    }
+    let folder = match super::files_folder_for_config(&config_id, &resolve_user_key(requesting_user)) {
+        Ok(path) => path,
+        Err(error) => return error.hresult(),
+    };
     let mut bytes = folder.to_string_lossy().into_owned().into_bytes();
     bytes.push(0);
     let context = Box::into_raw(Box::new(FolderContext {
+        path: folder,
         folder: bytes,
         hr: S_OK,
     }));
@@ -1727,7 +1740,7 @@ unsafe extern "system" fn files_get_folder_with_ui_result(
 
 unsafe extern "system" fn files_get_remaining_quota(
     _interface: *mut c_void,
-    _user: *mut c_void,
+    user: *mut c_void,
     configuration_id: *const c_char,
     remaining_quota: *mut i64,
 ) -> HResult {
@@ -1739,7 +1752,7 @@ unsafe extern "system" fn files_get_remaining_quota(
         Ok(None) => "default".to_string(),
         Err(status) => return status,
     };
-    let store = match super::store_for_config(&config_id, "default") {
+    let store = match super::store_for_config(&config_id, &resolve_user_key(user)) {
         Ok(store) => store,
         Err(error) => return error.hresult(),
     };
@@ -1851,6 +1864,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let config = crate::config::Config {
             enable_custom_cloud_saves: true,
+            custom_cloud_saves_isolate_users: false, // The COM fixture supplies a null XUser.
             custom_cloud_saves_root: root.to_string_lossy().into_owned(),
             custom_cloud_saves_quota_mb: 64,
             ..crate::config::Config::default()
@@ -2046,6 +2060,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let config = crate::config::Config {
             enable_custom_cloud_saves: true,
+            custom_cloud_saves_isolate_users: false, // The COM fixture supplies a null XUser.
             custom_cloud_saves_root: root.to_string_lossy().into_owned(),
             custom_cloud_saves_quota_mb: 64,
             ..crate::config::Config::default()
