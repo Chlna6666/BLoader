@@ -101,6 +101,7 @@ static CHANGE_REGISTRATIONS: OnceLock<Mutex<HashMap<u64, Arc<ChangeRegistration>
 static SIGNOUT_WAIT: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 static PROCESS_EXIT_HOOK: OnceLock<Result<(), String>> = OnceLock::new();
 static ORIGINAL_RTL_EXIT_USER_PROCESS: AtomicUsize = AtomicUsize::new(0);
+static REPLACING_USER: AtomicBool = AtomicBool::new(false);
 static PROCESS_SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -194,6 +195,9 @@ pub fn active_handle_exists() -> bool {
 
 pub fn acquire_added_handle() -> HResult {
     loop {
+        if REPLACING_USER.load(Ordering::Acquire) {
+            return E_GAMEUSER_SIGNED_OUT;
+        }
         match state() {
             XUSER_STATE_SIGNED_IN => {
                 USER_WAS_ADDED.store(true, Ordering::Release);
@@ -350,6 +354,40 @@ fn force_complete_sign_out() {
     }
 }
 
+// The authenticated pipe has a single reader. Never hold a session lock while
+// calling game code: sign-out handlers may synchronously request a deferral.
+pub(crate) fn replace_session(next: super::super::Session) {
+    let Some(slot) = super::super::SESSION.get() else { return };
+    if PROCESS_SHUTDOWN_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let changed = slot.read().unwrap_or_else(|e| e.into_inner()).xuid != next.xuid;
+    if changed {
+        REPLACING_USER.store(true, Ordering::Release);
+        if USER_WAS_ADDED.load(Ordering::Acquire) {
+            begin_sign_out("account-switch");
+            if !wait_for_signed_out(Duration::from_secs(15)) {
+                REPLACING_USER.store(false, Ordering::Release);
+                bridge_warn("旧账号仍在保存数据，取消本次账号替换");
+                return;
+            }
+        }
+    }
+    if PROCESS_SHUTDOWN_STARTED.load(Ordering::Acquire) {
+        REPLACING_USER.store(false, Ordering::Release);
+        return;
+    }
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    if changed {
+        USER_HANDLE_COUNT.store(0, Ordering::Release);
+        USER_WAS_ADDED.store(false, Ordering::Release);
+        USER_STATE.store(XUSER_STATE_SIGNED_IN, Ordering::Release);
+        REPLACING_USER.store(false, Ordering::Release);
+    }
+    bridge_info("已验证并更新托管账号会话，正在通知游戏");
+    dispatch_change_event(XUSER_CHANGE_EVENT_SIGNED_IN_AGAIN);
+}
+
 fn begin_process_shutdown(exit_status: i32) {
     bridge_info(&format!(
         "检测到正常进程退出；正在提交 XUser 注销生命周期 | source=ntdll!RtlExitUserProcess | exit_status=0x{:08X}",
@@ -424,7 +462,7 @@ fn ensure_process_exit_hook() -> Result<(), String> {
 }
 
 fn restore_signed_in_for_registration() -> bool {
-    if PROCESS_SHUTDOWN_STARTED.load(Ordering::Acquire) {
+    if REPLACING_USER.load(Ordering::Acquire) || PROCESS_SHUTDOWN_STARTED.load(Ordering::Acquire) {
         return false;
     }
     if USER_STATE
@@ -604,6 +642,47 @@ pub unsafe fn close_sign_out_deferral_handle(deferral: *mut c_void) {
     if matches!(previous, Ok(1)) {
         try_complete_sign_out();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn live_switch_keeps_old_handles_isolated_and_notifies_in_order() {
+    use super::super::{SESSION, Session, crypto};
+    static EVENTS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn record(_: *mut c_void, id: XUserLocalId, event: u32) {
+        EVENTS.lock().unwrap().push((id.value, event));
+    }
+    fn fixture(xuid: u64) -> Session {
+        Session {
+            xuid,
+            local_id: XUserLocalId { value: xuid },
+            gamertag: format!("fixture-{xuid}"),
+            age_group: 0,
+            privileges: vec![],
+            tokens: vec![],
+            signing_key: crypto::inert_key(),
+            gamer_picture_png: None,
+        }
+    }
+    let initial = Arc::new(fixture(101));
+    assert!(SESSION.set(std::sync::RwLock::new(initial.clone())).is_ok());
+    let token = next_registration_token();
+    registrations().lock().unwrap().insert(token, Arc::new(ChangeRegistration {
+        token, context: 0, callback: record, active: AtomicBool::new(true),
+        in_flight: Mutex::new(0), idle: Condvar::new(),
+    }));
+    assert_eq!(acquire_added_handle(), S_OK);
+    let first = super::provider_interface().unwrap();
+    replace_session(fixture(101));
+    assert!(super::valid_user(first));
+    assert!(!Arc::ptr_eq(&session().unwrap(), &initial));
+    replace_session(fixture(202));
+    assert!(!super::valid_user(first));
+    assert_eq!(super::user_xuid(first), Some(101));
+    assert_eq!(super::user_xuid(super::provider_interface().unwrap()), Some(202));
+    assert_eq!(state(), XUSER_STATE_SIGNED_IN);
+    assert_eq!(*EVENTS.lock().unwrap(), vec![(101, 0), (101, 1), (101, 2), (202, 0)]);
+    registrations().lock().unwrap().remove(&token);
 }
 
 fn wide(value: &str) -> Vec<u16> {

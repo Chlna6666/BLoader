@@ -214,6 +214,11 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
+pub(super) fn inert_key() -> SigningKey {
+    SigningKey { algorithm: ptr::null_mut(), key: ptr::null_mut() }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

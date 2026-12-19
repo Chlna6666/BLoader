@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -36,7 +36,7 @@ use crate::platform::logging;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const XUSER_BRIDGE_PROTOCOL: u32 = 1;
 
-static SESSION: OnceLock<Session> = OnceLock::new();
+static SESSION: OnceLock<RwLock<Arc<Session>>> = OnceLock::new();
 static ORIGINAL_QUERY_API: OnceLock<usize> = OnceLock::new();
 static QUERY_HOOK_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static XUSER_QUERY_FIRST_CALL: AtomicBool = AtomicBool::new(false);
@@ -86,9 +86,9 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
         return;
     }
 
-    let session = match ipc::receive_session() {
-        Ok(Some(session)) => Some(session),
-        Ok(None) => None,
+    let (session, updates) = match ipc::receive_session() {
+        Ok(Some((session, updates))) => (Some(session), Some(updates)),
+        Ok(None) => (None, None),
         Err(error) => {
             bridge_warn(&format!(
                 "BMCBL 安全会话验证失败；系统原生 xgameruntime.dll 将继续提供 XUser 登录 | reason={error}"
@@ -96,7 +96,7 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
             if !custom_saves {
                 return;
             }
-            None
+            (None, None)
         }
     };
 
@@ -111,14 +111,18 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
         .unwrap_or_else(|| "native-user".to_string());
     if session.is_some() {
         bridge_info(&format!(
-            "已从 BMCBL 安全一次性管道接收并验证 Xbox 会话 | xbox_gamertag={gamertag} | next=load-official-runtime-and-hook"
+            "已从 BMCBL 进程专用管道接收并验证 Xbox 会话 | xbox_gamertag={gamertag} | next=load-official-runtime-and-hook"
         ));
     }
     if custom_saves {
         bridge_info("自定义云存档已启用；QueryApiImpl 将接管 CLSID_XGameSaveImpl");
     }
 
-    match install_hook(session, custom_saves) {
+    let installation = install_hook(session, custom_saves);
+    if installation.is_ok() && let Some(updates) = updates {
+        updates.listen();
+    }
+    match installation {
         Ok(report) => bridge_info(&format!(
             "QueryApiImpl Bridge 已启用；持有官方 trampoline | xbox_gamertag={gamertag} | custom_cloud_saves={} | native_runtime_source={} | native_runtime_path={} | QueryApiImpl=0x{:X} | trampoline=0x{:X}",
             custom_saves,
@@ -223,7 +227,7 @@ fn install_hook(session: Option<Session>, custom_saves: bool) -> Result<HookInst
         .map_err(|_| "official QueryApiImpl trampoline was already installed".to_string())?;
     if let Some(session) = session {
         SESSION
-            .set(session)
+            .set(RwLock::new(Arc::new(session)))
             .map_err(|_| "XUser session was already installed".to_string())?;
     }
     if custom_saves {
@@ -240,8 +244,8 @@ fn install_hook(session: Option<Session>, custom_saves: bool) -> Result<HookInst
     })
 }
 
-pub(crate) fn session() -> Option<&'static Session> {
-    SESSION.get()
+pub(crate) fn session() -> Option<Arc<Session>> {
+    Some(SESSION.get()?.read().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 pub(crate) unsafe fn call_original_query(

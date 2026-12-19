@@ -2,6 +2,7 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use core::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as PipeHandle};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{mem, ptr, time::{SystemTime, UNIX_EPOCH}};
@@ -169,20 +170,42 @@ struct WireDocument {
     gamer_picture_b64: Option<String>,
 }
 
-/// Opens exactly one BMCBL pipe named for the current Minecraft PID. If the
-/// pipe does not exist, this returns immediately and the caller must leave the
-/// official Microsoft XUser implementation untouched.
-pub fn receive_session() -> Result<Option<Session>, String> {
-    let mut payload = match receive_payload()? {
-        Some(payload) => payload,
-        None => return Ok(None),
-    };
-    let result = parse_session(&payload).map(Some);
-    payload.zeroize();
-    result
+// One authenticated connection per game process. Never reopen a named pipe
+// after disconnect: only the verified launch parent may supply updates.
+pub(super) struct Updates {
+    pipe: PipeHandle,
+    server_pid: u32,
 }
 
-fn receive_payload() -> Result<Option<Vec<u8>>, String> {
+impl Updates {
+    fn read(&self) -> Result<Session, String> {
+        let mut bytes = read_frame(self.pipe.as_raw_handle(), self.server_pid)?;
+        let result = parse_session(&bytes);
+        bytes.zeroize();
+        result
+    }
+
+    pub(super) fn listen(self) {
+        if let Err(error) = std::thread::Builder::new()
+            .name("bloader-account".into())
+            .spawn(move || {
+                loop {
+                    match self.read() {
+                        Ok(next) => super::xuser::replace_session(next),
+                        Err(error) => {
+                            super::bridge_info(&format!("账号更新通道已关闭 | reason={error}"));
+                            break;
+                        }
+                    }
+                }
+            })
+        {
+            super::bridge_warn(&format!("无法启动账号更新监听 | reason={error}"));
+        }
+    }
+}
+
+pub(super) fn receive_session() -> Result<Option<(Session, Updates)>, String> {
     let current_pid = unsafe { GetCurrentProcessId() };
     let pipe_name = wide(&format!(r"\\.\pipe\BMCBL.XUser.{current_pid}"));
     let handle = unsafe {
@@ -210,8 +233,19 @@ fn receive_payload() -> Result<Option<Vec<u8>>, String> {
         return Err("pipe server is not the Minecraft parent process".to_string());
     }
 
+    // Transfer the verified handle exactly once to the background reader.
+    let updates = Updates {
+        pipe: unsafe { PipeHandle::from_raw_handle(pipe.0) },
+        server_pid,
+    };
+    mem::forget(pipe);
+    Ok(Some((updates.read()?, updates)))
+}
+
+fn read_frame(pipe: *mut c_void, server_pid: u32) -> Result<Vec<u8>, String> {
+    let current_pid = unsafe { GetCurrentProcessId() };
     let mut header = [0u8; PIPE_HEADER_SIZE];
-    read_exact(pipe.0, &mut header)?;
+    read_exact(pipe, &mut header)?;
     if &header[..8] != PIPE_MAGIC {
         return Err("invalid XUser pipe magic".to_string());
     }
@@ -242,7 +276,7 @@ fn receive_payload() -> Result<Option<Vec<u8>>, String> {
     }
 
     let mut payload = vec![0u8; payload_len];
-    if let Err(error) = read_exact(pipe.0, &mut payload) {
+    if let Err(error) = read_exact(pipe, &mut payload) {
         payload.zeroize();
         return Err(error);
     }
@@ -251,7 +285,7 @@ fn receive_payload() -> Result<Option<Vec<u8>>, String> {
         payload.zeroize();
         return Err("XUser payload digest mismatch".to_string());
     }
-    Ok(Some(payload))
+    Ok(payload)
 }
 
 fn parse_session(payload: &[u8]) -> Result<Session, String> {

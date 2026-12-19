@@ -38,36 +38,50 @@ unsafe impl Sync for XUserObject {}
 
 static USER_VTABLE: OnceLock<XUserVtable> = OnceLock::new();
 static GAMERTAG_VTABLE: OnceLock<XUserGamertagVtable> = OnceLock::new();
-static USER_OBJECT: OnceLock<XUserObject> = OnceLock::new();
+// Keep the tiny, credential-free ABI objects alive for outstanding game handles.
+// Never recycle an old user's pointer for another account.
+static USERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Box<XUserObject>>>> =
+    std::sync::LazyLock::new(Default::default);
 static XUSER_ADD_IDENTITY: u8 = 0;
 const XUSER_ADD_NAME: &[u8] = b"XUserAddAsync\0";
 
-fn user_object() -> Option<&'static XUserObject> {
-    session()?;
-    Some(USER_OBJECT.get_or_init(|| XUserObject {
+fn user_object(xuid: u64) -> *mut XUserObject {
+    let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    let object = users.entry(xuid).or_insert_with(|| Box::new(XUserObject {
         vtable: user_vtable(),
         gamertag: XUserGamertagInterface {
             vtable: gamertag_vtable(),
         },
-    }))
+    }));
+    ptr::from_ref(object.as_ref()).cast_mut()
 }
 
 pub fn provider_interface() -> Option<*mut c_void> {
-    Some(user_object()? as *const XUserObject as *mut c_void)
+    Some(user_object(session()?.xuid).cast())
 }
 
 fn gamertag_interface() -> Option<*mut c_void> {
-    let object = user_object()?;
-    Some(&object.gamertag as *const XUserGamertagInterface as *mut c_void)
+    let object = user_object(session()?.xuid);
+    Some(unsafe { ptr::addr_of_mut!((*object).gamertag).cast() })
+}
+
+pub(super) fn session_for_user(user: XUserHandle) -> Option<std::sync::Arc<super::Session>> {
+    let current = session()?;
+    (user_object(current.xuid).cast::<c_void>() == user).then_some(current)
 }
 
 pub fn valid_user(user: XUserHandle) -> bool {
-    provider_interface().is_some_and(|provider| user == provider)
+    session_for_user(user).is_some()
 }
 
 pub(crate) fn user_xuid(user: XUserHandle) -> Option<u64> {
-    valid_user(user).then(|| session().map(|session| session.xuid)).flatten()
+    let users = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    users.iter().find_map(|(&id, object)| {
+        (ptr::from_ref(object.as_ref()).cast_mut().cast::<c_void>() == user).then_some(id)
+    })
 }
+
+pub(super) use lifecycle::replace_session;
 
 pub unsafe fn query_interface(iid: *const Guid, out: *mut *mut c_void) -> HResult {
     if iid.is_null() || out.is_null() {
@@ -217,6 +231,9 @@ unsafe extern "system" fn xuser_add_provider(
                 return E_NOT_SUFFICIENT_BUFFER;
             }
             let context = unsafe { &mut *context };
+            if !valid_user(context.handle as XUserHandle) {
+                return E_GAMEUSER_SIGNED_OUT;
+            }
             if !context.claimed {
                 let status = lifecycle::acquire_added_handle();
                 if status < 0 {
@@ -304,11 +321,11 @@ unsafe extern "system" fn get_local_id(
     if local_id.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
+    };
     unsafe {
-        local_id.write(session().unwrap().local_id);
+        local_id.write(current.local_id);
     }
     S_OK
 }
@@ -321,7 +338,10 @@ unsafe extern "system" fn find_user_by_local_id(
     if user.is_null() {
         return E_POINTER;
     }
-    if local_id != session().unwrap().local_id || !lifecycle::active_handle_exists() {
+    let Some(current) = session() else {
+        return E_GAMEUSER_USER_NOT_FOUND;
+    };
+    if local_id != current.local_id || !lifecycle::active_handle_exists() {
         return E_GAMEUSER_USER_NOT_FOUND;
     }
     let status = lifecycle::duplicate_active_handle();
@@ -329,7 +349,7 @@ unsafe extern "system" fn find_user_by_local_id(
         return status;
     }
     unsafe {
-        user.write(provider_interface().unwrap());
+        user.write(user_object(current.xuid).cast());
     }
     S_OK
 }
@@ -342,11 +362,11 @@ unsafe extern "system" fn get_id(
     if user_id.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
+    };
     unsafe {
-        user_id.write(session().unwrap().xuid);
+        user_id.write(current.xuid);
     }
     S_OK
 }
@@ -359,7 +379,10 @@ unsafe extern "system" fn find_user_by_id(
     if user.is_null() {
         return E_POINTER;
     }
-    if user_id != session().unwrap().xuid || !lifecycle::active_handle_exists() {
+    let Some(current) = session() else {
+        return E_GAMEUSER_USER_NOT_FOUND;
+    };
+    if user_id != current.xuid || !lifecycle::active_handle_exists() {
         return E_GAMEUSER_USER_NOT_FOUND;
     }
     let status = lifecycle::duplicate_active_handle();
@@ -367,7 +390,7 @@ unsafe extern "system" fn find_user_by_id(
         return status;
     }
     unsafe {
-        user.write(provider_interface().unwrap());
+        user.write(user_object(current.xuid).cast());
     }
     S_OK
 }
@@ -398,7 +421,11 @@ unsafe extern "system" fn get_state(
         return E_POINTER;
     }
     if !valid_user(user) {
-        return E_INVALIDARG;
+        if user_xuid(user).is_none() {
+            return E_INVALIDARG;
+        }
+        unsafe { state.write(lifecycle::XUSER_STATE_SIGNED_OUT) };
+        return S_OK;
     }
     unsafe {
         state.write(lifecycle::state());
@@ -414,11 +441,11 @@ unsafe extern "system" fn get_age_group(
     if age_group.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
+    };
     unsafe {
-        age_group.write(session().unwrap().age_group);
+        age_group.write(current.age_group);
     }
     S_OK
 }
@@ -434,15 +461,14 @@ unsafe extern "system" fn check_privilege(
     if has_privilege.is_null() || deny_reason.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
+    };
     if lifecycle::state() != XUSER_STATE_SIGNED_IN {
         return E_GAMEUSER_SIGNED_OUT;
     }
     let allowed = privilege >= 0
-        && session()
-            .unwrap()
+        && current
             .privileges
             .contains(&(privilege as u32));
     unsafe {
@@ -499,11 +525,11 @@ unsafe extern "system" fn get_gamertag(
     if gamertag.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
+    };
     let value = match component {
-        0 | 1 | 3 => session().unwrap().gamertag.as_str(),
+        0 | 1 | 3 => current.gamertag.as_str(),
         2 => "",
         _ => return E_INVALIDARG,
     };
@@ -591,10 +617,10 @@ unsafe extern "system" fn get_gamer_picture_async(
     if async_block.is_null() {
         return E_POINTER;
     }
-    if !valid_user(user) {
+    let Some(current) = session_for_user(user) else {
         return E_INVALIDARG;
-    }
-    let Some(bytes) = session().and_then(|session| session.gamer_picture_png.clone()) else {
+    };
+    let Some(bytes) = current.gamer_picture_png.clone() else {
         return E_FAIL;
     };
     let context = Box::into_raw(Box::new(GamerPictureContext { bytes }));

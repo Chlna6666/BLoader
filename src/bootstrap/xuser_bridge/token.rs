@@ -83,6 +83,7 @@ impl SigningPolicy {
 }
 
 struct TokenContext {
+    identity: std::sync::Arc<super::Session>,
     utf16: bool,
     method: String,
     request_target: String,
@@ -105,11 +106,8 @@ impl TokenContext {
         body: &[u8],
         utf16: bool,
     ) -> Result<Self, HResult> {
-        if !xuser::valid_user(user) {
-            return Err(E_INVALIDARG);
-        }
+        let runtime = xuser::session_for_user(user).ok_or(E_INVALIDARG)?;
         let relying_party = relying_party_for_url(url);
-        let runtime = session().ok_or(E_FAIL)?;
         let token = runtime
             .token_for_relying_party(relying_party)
             .ok_or(E_FAIL)?;
@@ -131,6 +129,7 @@ impl TokenContext {
         authorization_utf16.push(0);
 
         Ok(Self {
+            identity: runtime,
             utf16,
             method: method.to_ascii_uppercase(),
             request_target,
@@ -146,6 +145,9 @@ impl TokenContext {
     }
 
     fn prepare(&mut self) -> Result<(), HResult> {
+        if session().is_none_or(|current| !std::sync::Arc::ptr_eq(&current, &self.identity)) {
+            return Err(E_FAIL);
+        }
         if self.prepared {
             return Ok(());
         }
@@ -162,9 +164,7 @@ impl TokenContext {
         let body_to_sign = &self.body[..self.body.len().min(self.max_body_bytes)];
 
         let signature_text = Zeroizing::new(
-            session()
-                .ok_or(E_FAIL)?
-                .signing_key
+            self.identity.signing_key
                 .sign_request(
                     &self.method,
                     &self.request_target,
@@ -262,6 +262,9 @@ unsafe extern "system" fn token_provider(
         }
         XAsyncOp::GetResult => {
             let context = unsafe { &*context };
+            if session().is_none_or(|current| !std::sync::Arc::ptr_eq(&current, &context.identity)) {
+                return E_FAIL;
+            }
             let Some(required_size) = context.required_size() else {
                 return E_FAIL;
             };
