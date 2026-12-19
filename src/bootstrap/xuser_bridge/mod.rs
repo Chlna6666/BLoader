@@ -7,11 +7,12 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("BLoader's embedded XUser bridge currently supports Windows x64 only");
 
-mod abi;
+pub(crate) mod abi;
+pub(crate) use xuser::user_xuid;
 mod crypto;
 mod ipc;
 mod token;
-mod xasync;
+pub(crate) mod xasync;
 mod xuser;
 
 use core::ffi::c_void;
@@ -29,6 +30,7 @@ use std::{
 use abi::{CLSID_XUSER_IMPL, E_POINTER, Guid, HResult, QueryApiImplFn};
 use ipc::Session;
 
+use crate::bootstrap::cloud_saves;
 use crate::platform::logging;
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -38,6 +40,7 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 static ORIGINAL_QUERY_API: OnceLock<usize> = OnceLock::new();
 static QUERY_HOOK_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static XUSER_QUERY_FIRST_CALL: AtomicBool = AtomicBool::new(false);
+static XGAMESAVE_QUERY_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static PENDING_LOGS: OnceLock<Mutex<Vec<PendingLog>>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -70,10 +73,12 @@ unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
 }
 
-pub fn initialize_before_mods() {
+pub fn initialize_before_mods(config: &crate::config::Config) {
+    cloud_saves::update_config(config);
+    let custom_saves = cloud_saves::enabled();
     bridge_info(&format!(
-        "XUser Bridge 入口已执行 | protocol={} | mode=pipe-gated | hook=QueryApiImpl-only",
-        XUSER_BRIDGE_PROTOCOL
+        "XUser Bridge 入口已执行 | protocol={} | mode=pipe-gated | hook=QueryApiImpl-only | custom_cloud_saves={}",
+        XUSER_BRIDGE_PROTOCOL, custom_saves
     ));
 
     if SESSION.get().is_some() {
@@ -81,38 +86,49 @@ pub fn initialize_before_mods() {
         return;
     }
 
-    let candidate = match ipc::receive_session() {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            bridge_info(&official_runtime_passthrough_message());
-            return;
-        }
+    let session = match ipc::receive_session() {
+        Ok(Some(session)) => Some(session),
+        Ok(None) => None,
         Err(error) => {
             bridge_warn(&format!(
-                "BMCBL 安全会话验证失败；不安装 QueryApiImpl Hook；系统原生 xgameruntime.dll 将按游戏正常流程启动，继续使用微软官方 XUser 登录 | reason={error}"
+                "BMCBL 安全会话验证失败；系统原生 xgameruntime.dll 将继续提供 XUser 登录 | reason={error}"
             ));
-            return;
+            if !custom_saves {
+                return;
+            }
+            None
         }
     };
 
-    // Gamertag is public profile data and is useful for confirming that BMCBL
-    // delivered the intended account. Remove control characters and bound the
-    // length before it reaches any text log to prevent log injection.
-    let gamertag = sanitize_gamertag(&candidate.gamertag);
-    bridge_info(&format!(
-        "已从 BMCBL 安全一次性管道接收并验证 Xbox 会话 | xbox_gamertag={gamertag} | next=load-official-runtime-and-hook"
-    ));
+    if session.is_none() && !custom_saves {
+        bridge_info(&official_runtime_passthrough_message());
+        return;
+    }
 
-    match install_hook(candidate) {
+    let gamertag = session
+        .as_ref()
+        .map(|candidate| sanitize_gamertag(&candidate.gamertag))
+        .unwrap_or_else(|| "native-user".to_string());
+    if session.is_some() {
+        bridge_info(&format!(
+            "已从 BMCBL 安全一次性管道接收并验证 Xbox 会话 | xbox_gamertag={gamertag} | next=load-official-runtime-and-hook"
+        ));
+    }
+    if custom_saves {
+        bridge_info("自定义云存档已启用；QueryApiImpl 将接管 CLSID_XGameSaveImpl");
+    }
+
+    match install_hook(session, custom_saves) {
         Ok(report) => bridge_info(&format!(
-            "XUser Bridge 已启用；仅接管官方 QueryApiImpl | xbox_gamertag={gamertag} | native_runtime_source={} | native_runtime_path={} | QueryApiImpl=0x{:X} | trampoline=0x{:X}",
+            "QueryApiImpl Bridge 已启用；持有官方 trampoline | xbox_gamertag={gamertag} | custom_cloud_saves={} | native_runtime_source={} | native_runtime_path={} | QueryApiImpl=0x{:X} | trampoline=0x{:X}",
+            custom_saves,
             report.runtime_source,
             report.runtime_path,
             report.query_api_address,
             report.trampoline_address,
         )),
         Err(error) => bridge_error(&format!(
-            "QueryApiImpl Hook 安装失败；自定义 XUser 已停用；系统原生 xgameruntime.dll 保持原样，继续使用微软官方 XUser 登录 | reason={error}"
+            "QueryApiImpl Hook 安装失败；自定义 XUser/云存档已停用；系统原生 xgameruntime.dll 保持原样，继续使用微软官方实现 | reason={error}"
         )),
     }
 }
@@ -154,16 +170,17 @@ pub fn publish_pending_logs() {
     }
 }
 
-fn install_hook(session: Session) -> Result<HookInstallReport, String> {
+fn install_hook(session: Option<Session>, custom_saves: bool) -> Result<HookInstallReport, String> {
     let module_name = wide("xgameruntime.dll");
     let mut module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
     let runtime_source = if module.is_null() {
-        // This path is reached only after a process-scoped BMCBL session has
-        // been authenticated. Loading exclusively from System32 ensures the
-        // official runtime is present before the executable can resolve or call
-        // QueryApiImpl. No-session launches never execute this load.
+        // This path is reached only after a process-scoped BMCBL session was
+        // authenticated or custom cloud saves were enabled in config. Loading
+        // exclusively from System32 ensures the official runtime is present
+        // before the executable can resolve or call QueryApiImpl. Normal
+        // launches with both features disabled never execute this load.
         bridge_info(
-            "已认证 BMCBL 会话，但系统原生 xgameruntime.dll 尚未映射；正在从 System32 同步加载官方 Runtime",
+            "需要 XUser/自定义云存档桥接，但系统原生 xgameruntime.dll 尚未映射；正在从 System32 同步加载官方 Runtime",
         );
         module = unsafe {
             LoadLibraryExW(
@@ -204,9 +221,14 @@ fn install_hook(session: Session) -> Result<HookInstallReport, String> {
     ORIGINAL_QUERY_API
         .set(trampoline as usize)
         .map_err(|_| "official QueryApiImpl trampoline was already installed".to_string())?;
-    SESSION
-        .set(session)
-        .map_err(|_| "XUser session was already installed".to_string())?;
+    if let Some(session) = session {
+        SESSION
+            .set(session)
+            .map_err(|_| "XUser session was already installed".to_string())?;
+    }
+    if custom_saves {
+        bridge_info("自定义云存档已通过 QueryApiImpl Hook 启用（官方 XGameSave 实现保持可回退）");
+    }
     unsafe { MinHook::enable_all_hooks() }
         .map_err(|status| format!("MinHook enable failed: {status:?}"))?;
 
@@ -234,6 +256,11 @@ pub(crate) unsafe fn call_original_query(
     unsafe { function(runtime_class_id, interface_id, out) }
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_original_query(address: usize) -> bool {
+    ORIGINAL_QUERY_API.set(address).is_ok()
+}
+
 unsafe extern "system" fn query_api_hook(
     runtime_class_id: *const Guid,
     interface_id: *const Guid,
@@ -250,7 +277,7 @@ unsafe extern "system" fn query_api_hook(
         out.write(ptr::null_mut());
     }
 
-    if unsafe { *runtime_class_id } == CLSID_XUSER_IMPL {
+    if unsafe { *runtime_class_id } == CLSID_XUSER_IMPL && session().is_some() {
         if !XUSER_QUERY_FIRST_CALL.swap(true, Ordering::AcqRel) {
             let gamertag = session()
                 .map(|session| sanitize_gamertag(&session.gamertag))
@@ -260,6 +287,15 @@ unsafe extern "system" fn query_api_hook(
             ));
         }
         return unsafe { xuser::query_interface(interface_id, out) };
+    }
+
+    if unsafe { *runtime_class_id } == cloud_saves::CLSID_XGAMESAVE_IMPL && cloud_saves::enabled() {
+        if !XGAMESAVE_QUERY_FIRST_CALL.swap(true, Ordering::AcqRel) {
+            bridge_info(
+                "QueryApiImpl 已请求 CLSID_XGameSaveImpl；返回 BLoader 自定义云存档实现",
+            );
+        }
+        return unsafe { cloud_saves::query_interface(interface_id, out) };
     }
 
     unsafe { call_original_query(runtime_class_id, interface_id, out) }
@@ -346,7 +382,7 @@ fn queue_pending(level: BridgeLogLevel, message: &str) {
     });
 }
 
-fn bridge_info(message: &str) {
+pub(crate) fn bridge_info(message: &str) {
     logging::write_bootstrap_marker(&format!("xuser-bridge.info {message}"));
     if logging::is_ready() {
         logging::scoped_info_message("xuser-bridge", message);
@@ -355,7 +391,7 @@ fn bridge_info(message: &str) {
     }
 }
 
-fn bridge_warn(message: &str) {
+pub(crate) fn bridge_warn(message: &str) {
     logging::write_bootstrap_marker(&format!("xuser-bridge.warn {message}"));
     if logging::is_ready() {
         logging::scoped_warn_message("xuser-bridge", message);
@@ -364,7 +400,7 @@ fn bridge_warn(message: &str) {
     }
 }
 
-fn bridge_error(message: &str) {
+pub(crate) fn bridge_error(message: &str) {
     logging::write_bootstrap_marker(&format!("xuser-bridge.error {message}"));
     if logging::is_ready() {
         logging::scoped_error_message("xuser-bridge", message);

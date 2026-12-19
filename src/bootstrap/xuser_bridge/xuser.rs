@@ -65,6 +65,10 @@ pub fn valid_user(user: XUserHandle) -> bool {
     provider_interface().is_some_and(|provider| user == provider)
 }
 
+pub(crate) fn user_xuid(user: XUserHandle) -> Option<u64> {
+    valid_user(user).then(|| session().map(|session| session.xuid)).flatten()
+}
+
 pub unsafe fn query_interface(iid: *const Guid, out: *mut *mut c_void) -> HResult {
     if iid.is_null() || out.is_null() {
         return E_POINTER;

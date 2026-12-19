@@ -319,8 +319,34 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 | `enable_mc_bug_fix` | `true` | 内置游戏问题修复，含[解包版文件选择器兼容](docs/UNPACKAGED.md) |
 | `audit_resource_packs` | `false` | 仅在显式开启时对已识别的解包实例做[只读资源包预检](docs/UNPACKAGED.md)，不阻断、不修改文件 |
 | `enable_cosmetics` | `true` | 内置披风模块总开关（详见下文） |
+| `enable_custom_cloud_saves` | `false` | 启用自研 XGameSave 自定义云存档（不使用 Xbox/WGS 存储；修改后需重启游戏） |
+| `custom_cloud_saves_root` | `CloudSaves` | 自定义云存档根目录；相对路径以 BLoader 所在目录为基准，也可填绝对路径、映射网络盘或 UNC 共享路径 |
+| `custom_cloud_saves_quota_mb` | `0` | 自定义云存档配额（MiB）；`0` 自动按磁盘/WebDAV 服务器配额显示 |
+| `custom_cloud_saves_s3_endpoint` | `""` | S3 兼容服务地址（如 `http://127.0.0.1:9000`）；与 bucket 同时非空时启用 S3 后端 |
+| `custom_cloud_saves_s3_bucket` | `""` | S3 bucket 名称 |
+| `custom_cloud_saves_s3_region` | `us-east-1` | SigV4 签名区域 |
+| `custom_cloud_saves_s3_prefix` | `bloader` | 对象键前缀；实际键为 `<prefix>/<configurationId>/containers/...` |
+| `custom_cloud_saves_s3_access_key` | `""` | S3 Access Key；与 Secret Key 同时为空时不签名（适合本地测试） |
+| `custom_cloud_saves_s3_secret_key` | `""` | S3 Secret Key |
+| `custom_cloud_saves_s3_path_style` | `true` | path-style 寻址（`endpoint/bucket`）；本地 S3 服务通常需要 |
+| `custom_cloud_saves_webdav_endpoint` | `""` | WebDAV 集合地址（如 `https://host/dav/saves/`）；非空时优先使用 WebDAV 后端，无本机缓存 |
+| `custom_cloud_saves_webdav_username` | `""` | WebDAV 用户名（Basic Auth） |
+| `custom_cloud_saves_webdav_password` | `""` | WebDAV 密码 |
+| `custom_cloud_saves_webdav_prefix` | `bloader` | WebDAV 对象前缀；实际路径为 `<prefix>/<configurationId>/containers/...` |
+| `custom_cloud_saves_isolate_users` | `true` | 按 XUID 隔离每个账户的自定义云存档；设为 `false` 使用共享存储 |
 
-XUser Bridge 不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效一次性会话激活。
+XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效一次性会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。
+
+## 自定义云存档
+
+设置 `enable_custom_cloud_saves=true` 后，BLoader 在 `QueryApiImpl` 中接管 `CLSID_XGameSaveImpl`，返回自研 `IXGameSaveImpl3`（61 槽 vtable）而不是官方 `XGameSaveImpl`：
+
+- 文件夹后端：数据保存在 `custom_cloud_saves_root/<configurationId>/containers/<hex(container)>/`：`meta.json` 记录显示名、修改时间、blob 列表与大小，`blobs/<hex(blobName)>` 保存原始 blob。容器名和 blob 名全部十六进制编码，不接受路径分隔符逃逸；`meta.json` 与 blob 文件均先写临时文件再替换；校验与配额检查在写入前完成。`custom_cloud_saves_root` 可指向本地目录、OneDrive/Syncthing 等同步目录、映射网络盘或 UNC 共享。
+- S3 后端：当 `custom_cloud_saves_s3_endpoint` 与 `custom_cloud_saves_s3_bucket` 非空时启用，通过 WinHTTP 访问 S3 兼容服务（支持 HTTP/HTTPS、path-style 与 virtual-host 寻址、AWS SigV4 可选签名，支持 `ListObjectsV2` 分页、GET/PUT/DELETE）。对象键布局与文件夹后端一致：`<prefix>/<configurationId>/containers/<hex(container)>/meta.json` 与 `.../blobs/<hex(blob)>`。
+- WebDAV 后端：当 `custom_cloud_saves_webdav_endpoint` 非空时优先启用，通过 WinHTTP 直接执行 `PROPFIND Depth:1`、`MKCOL`、`GET`、`PUT`、`DELETE`（Basic Auth），无需本地 WGS 缓存或镜像目录。路径布局与文件夹/S3 后端一致：`<prefix>/<configurationId>/containers/<hex(container)>/meta.json` 与 `.../blobs/<hex(blob)>`。
+- 支持同步/异步初始化、配额查询、容器枚举/查询/创建/删除、blob 枚举/读取、事务性更新提交（`CreateUpdate` / `SubmitBlobWrite` / `SubmitBlobDelete` / `SubmitUpdate` / 异步版本）。异步操作经官方 `XThreading` 队列调度；配额超限在写入前拒绝，I/O 失败返回错误并保留旧元数据。
+- 与 BMCBL 托管账号的 XUser Bridge 并行工作：`CLSID_XUserImpl` 仍由 XUser Bridge 处理，`CLSID_XGameSaveImpl` 由此模块处理，其他 CLSID 原样交回官方运行时。未启用且无 BMCBL 会话时不会加载/挂钩 `xgameruntime.dll`，行为与原版 BLoader 一致。
+- 运行时热更新可改变根目录和新 provider 使用的配额；开关本身在启动时决定是否安装 Hook，修改后请重启游戏。自定义存储不读取也不修改官方 WGS 缓存。
 
 ## 内置披风模块
 

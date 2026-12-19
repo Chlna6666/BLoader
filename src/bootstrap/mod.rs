@@ -1,3 +1,4 @@
+pub mod cloud_saves;
 pub mod pre_main_gate;
 pub mod preloader_proxy;
 pub mod runtime_ready;

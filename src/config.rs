@@ -96,6 +96,59 @@ pub struct Config {
     #[serde(default = "default_locale")]
     pub default_locale: String,
 
+    /// Replace the Xbox/WGS XGameSave provider with BLoader's folder-backed
+    /// custom cloud-save implementation. Restart the game after changing.
+    #[serde(default = "default_false")]
+    pub enable_custom_cloud_saves: bool,
+
+    /// Root directory for custom cloud saves. Relative paths resolve against
+    /// the BLoader module directory.
+    #[serde(default = "default_custom_cloud_saves_root")]
+    pub custom_cloud_saves_root: String,
+
+    #[serde(default = "default_custom_cloud_saves_quota_mb")]
+    pub custom_cloud_saves_quota_mb: u64,
+
+    /// When both endpoint and bucket are non-empty, custom cloud saves use this
+    /// S3-compatible object store instead of `custom_cloud_saves_root`.
+    #[serde(default)]
+    pub custom_cloud_saves_s3_endpoint: String,
+
+    #[serde(default)]
+    pub custom_cloud_saves_s3_bucket: String,
+
+    #[serde(default = "default_custom_cloud_saves_s3_region")]
+    pub custom_cloud_saves_s3_region: String,
+
+    #[serde(default = "default_custom_cloud_saves_s3_prefix")]
+    pub custom_cloud_saves_s3_prefix: String,
+
+    #[serde(default)]
+    pub custom_cloud_saves_s3_access_key: String,
+
+    #[serde(default)]
+    pub custom_cloud_saves_s3_secret_key: String,
+
+    #[serde(default = "default_true")]
+    pub custom_cloud_saves_s3_path_style: bool,
+
+    /// When non-empty, custom cloud saves use this WebDAV collection directly
+    /// (no local cache). Takes precedence over S3/folder when set.
+    #[serde(default)]
+    pub custom_cloud_saves_webdav_endpoint: String,
+
+    #[serde(default)]
+    pub custom_cloud_saves_webdav_username: String,
+
+    #[serde(default)]
+    pub custom_cloud_saves_webdav_password: String,
+
+    #[serde(default = "default_custom_cloud_saves_webdav_prefix")]
+    pub custom_cloud_saves_webdav_prefix: String,
+
+    /// Isolate custom cloud saves per Xbox user (xuid) by default.
+    #[serde(default = "default_true")]
+    pub custom_cloud_saves_isolate_users: bool,
 }
 
 fn default_false() -> bool {
@@ -134,6 +187,26 @@ fn default_redirection_root() -> String {
     DEFAULT_REDIRECTION_ROOT.to_string()
 }
 
+fn default_custom_cloud_saves_root() -> String {
+    "CloudSaves".to_string()
+}
+
+fn default_custom_cloud_saves_quota_mb() -> u64 {
+    0
+}
+
+fn default_custom_cloud_saves_s3_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn default_custom_cloud_saves_s3_prefix() -> String {
+    "bloader".to_string()
+}
+
+fn default_custom_cloud_saves_webdav_prefix() -> String {
+    "bloader".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -158,6 +231,21 @@ impl Default for Config {
             log_level: default_log_level(),
             log_archive_days: default_log_archive_days(),
             default_locale: default_locale(),
+            enable_custom_cloud_saves: false,
+            custom_cloud_saves_root: default_custom_cloud_saves_root(),
+            custom_cloud_saves_quota_mb: default_custom_cloud_saves_quota_mb(),
+            custom_cloud_saves_s3_endpoint: String::new(),
+            custom_cloud_saves_s3_bucket: String::new(),
+            custom_cloud_saves_s3_region: default_custom_cloud_saves_s3_region(),
+            custom_cloud_saves_s3_prefix: default_custom_cloud_saves_s3_prefix(),
+            custom_cloud_saves_s3_access_key: String::new(),
+            custom_cloud_saves_s3_secret_key: String::new(),
+            custom_cloud_saves_s3_path_style: true,
+            custom_cloud_saves_webdav_endpoint: String::new(),
+            custom_cloud_saves_webdav_username: String::new(),
+            custom_cloud_saves_webdav_password: String::new(),
+            custom_cloud_saves_webdav_prefix: default_custom_cloud_saves_webdav_prefix(),
+            custom_cloud_saves_isolate_users: true,
         }
     }
 }
@@ -304,6 +392,7 @@ impl Config {
         logging::set_archive_retention_days(config.log_archive_days);
         crate::game::network_hook::update_config(config);
         crate::cosmetics::update_config(config);
+        crate::bootstrap::cloud_saves::update_config(config);
         logging::info_message(&format!(
             "Config applied (locale={}, mods={}, redirection={}, network={}, listen={}, archive_days={})",
             config.default_locale,
@@ -393,6 +482,17 @@ mod tests {
             Some(r"C:\BMCBL\skin_packs\custom")
         );
         assert_eq!(config.log_archive_days, DEFAULT_LOG_ARCHIVE_DAYS);
+        assert!(!config.enable_custom_cloud_saves);
+        assert_eq!(config.custom_cloud_saves_root, "CloudSaves");
+        assert_eq!(config.custom_cloud_saves_quota_mb, 0);
+        assert!(config.custom_cloud_saves_s3_endpoint.is_empty());
+        assert_eq!(config.custom_cloud_saves_s3_region, "us-east-1");
+        assert_eq!(config.custom_cloud_saves_s3_prefix, "bloader");
+        assert!(config.custom_cloud_saves_s3_path_style);
+        assert!(config.custom_cloud_saves_webdav_endpoint.is_empty());
+        assert!(config.custom_cloud_saves_webdav_username.is_empty());
+        assert!(config.custom_cloud_saves_webdav_password.is_empty());
+        assert_eq!(config.custom_cloud_saves_webdav_prefix, "bloader");
         assert_eq!(config.file_redirections.len(), 1);
         assert_eq!(config.mods, vec!["mods/example.dll"]);
     }
