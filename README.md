@@ -16,7 +16,7 @@ BLoader 0.2.4 起不再依赖独立代理 `xgameruntime.dll` 或 `xgameruntime_o
 
 ```text
 BMCBL
-  └─ 仅在存在有效 Win32 GDK 会话时创建一次性安全通道
+  └─ 仅在存在有效 Win32 GDK 会话时创建进程专用安全通道
        └─ BLoader.dll
             ├─ 校验目标 PID、父进程 PID、时效和载荷摘要
             ├─ 内置 Rust XUser / XAsync Provider
@@ -98,16 +98,18 @@ BLoader 会把 XUser/BMCBL 通信状态输出到结构化控制台和正常日�
 - 普通临时凭证文件；
 - BLoader Mod API。
 
-安全会话使用当前 Minecraft PID 派生的一次性本地命名管道，并执行：
+安全会话使用当前 Minecraft PID 派生的进程专用本地命名管道，并执行：
 
 - `PIPE_REJECT_REMOTE_CLIENTS`；
 - 受限 DACL；
 - BLoader 校验管道服务端 PID 必须是 Minecraft 父进程；
 - BMCBL 校验客户端 PID 必须是目标 Minecraft 进程；
 - 协议魔数、版本、目标 PID、启动器 PID、签发时间、失效时间、载荷长度和 SHA-256 校验；
-- 会话只消费一次，随后关闭并销毁管道；
+- 每次更新独立验证，只沿用启动时建立的连接，断开后不重连；
 - 私钥 Blob 导入 BCrypt 后立即清零；
 - Token、Authorization、Signature、请求 Body 和传输缓冲区按生命周期清零。
+
+运行期间，使用新版 BMCBL 启动单个托管实例后，可在账号管理中重新验证或切换托管账号。切换前请先保存并退出当前世界。BLoader 等待旧用户的退出回调和存档延迟完成，旧句柄仍归原用户。Windows 系统账号沿用官方登录流程，切换登录提供方仍需重启游戏。
 
 第三方 Mod 在安全会话消费并完成 Hook 初始化后才开始加载，不能通过正常 BLoader API 获得登录载荷。
 
@@ -286,7 +288,7 @@ logs/bloader/startup-timing.jsonl (仅手动启用启动计时)
 XUser Bridge 入口已执行
 BMCBL XUser pipe 已连接
 BMCBL XUser transport verified
-已从 BMCBL 安全一次性管道接收并验证 Xbox 会话
+已从 BMCBL 进程专用管道接收并验证 Xbox 会话
 系统原生 xgameruntime.dll 已就绪
 已定位系统原生 QueryApiImpl
 XUser Bridge 已启用；仅接管官方 QueryApiImpl
@@ -335,7 +337,7 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 | `custom_cloud_saves_webdav_prefix` | `bloader` | WebDAV 对象前缀；实际路径为 `<prefix>/<configurationId>/containers/...` |
 | `custom_cloud_saves_isolate_users` | `true` | 按 XUID 隔离每个账户的自定义云存档；设为 `false` 使用共享存储 |
 
-XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效一次性会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。
+XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。
 
 ## 自定义云存档
 
