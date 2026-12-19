@@ -29,7 +29,7 @@ const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const MAX_LIST_PAGES: usize = 100;
 const MAX_META_BYTES: usize = 8 * 1024 * 1024;
-const USER_AGENT: &str = "BLoader-CustomCloudSaves/1.0";
+const USER_AGENT: &str = concat!("BLoader/", env!("CARGO_PKG_VERSION"));
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
