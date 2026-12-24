@@ -2,7 +2,7 @@
 
 [![Windows build and release](https://github.com/Chlna6666/BLoader/actions/workflows/windows-release.yml/badge.svg)](https://github.com/Chlna6666/BLoader/actions/workflows/windows-release.yml)
 
-BLoader 是面向 Minecraft Bedrock 的开源 Rust Mod 加载器，以 `BLoader.dll` 进入游戏进程，负责原生 Mod 装载、日志捕获、崩溃诊断、文件重定向，以及与 BMCBL 配套的按需 GDK XUser 登录桥。
+BLoader 是面向 Minecraft Bedrock 的开源 Rust Mod 加载器，以 `BLoader.dll` 进入游戏进程，负责原生 Mod 装载、日志捕获、崩溃诊断、文件重定向，以及与 BMCBL 配套的 Windows GDK 多账号会话和可选自定义云存档。
 
 - 目标平台：Windows 10/11 x64
 - 编译目标：`x86_64-pc-windows-msvc`
@@ -10,110 +10,38 @@ BLoader 是面向 Minecraft Bedrock 的开源 Rust Mod 加载器，以 `BLoader.
 - 当前版本：以 `Cargo.toml` 的 `[package].version` 为唯一来源
 - 许可证：GPL-3.0
 
-## XUser 登录架构
+## Windows 多账号与在线能力
 
-BLoader 0.2.4 起不再依赖独立代理 `xgameruntime.dll` 或 `xgameruntime_o.dll`。
+- 支持新版 BMCBL 管理 Windows 系统 Xbox 账号和多个托管账号：登录、保存、切换、
+  重新验证及移除账号，GDK 玩家目录随所选账号切换。
+- Windows Win32 GDK 托管账号的个人资料、头像、在线状态、好友及成就已在实际游戏中
+  验证恢复；可用性仍受所用游戏版本、账号权限与服务状态影响。
+- 新版 BMCBL 支持对兼容的运行中托管实例重新验证或更新账号会话。
+  切换前先保存并退出当前世界；旧用户的句柄仍归原用户。系统账号与托管登录提供方切换需重启游戏。
+- 未提供有效托管会话时保留微软官方登录。UWP / AppContainer 和 Linux / Proton
+  不使用此托管游戏会话路径；BLoader 不替代微软账号授权或游戏许可。
 
-```text
-BMCBL
-  └─ 仅在存在有效 Win32 GDK 会话时创建进程专用安全通道
-       └─ BLoader.dll
-            ├─ 校验目标 PID、父进程 PID、时效和载荷摘要
-            ├─ 内置 Rust XUser / XAsync Provider
-            ├─ 只 Hook Microsoft xgameruntime.dll!QueryApiImpl
-            ├─ 为 XUserGetTokenAndSignatureAsync 生成 Token + Xbox PoP Signature
-            └─ 其他 XGameRuntime 接口继续由系统官方 xgameruntime.dll 实现
-```
+BMCBL 负责账号界面、正常 Microsoft / Xbox 登录、所选账号验证和实例生命周期；
+BLoader 负责该游戏内已验证会话的使用与用户状态变更。自定义云存档单独启用，
+不依赖开启托管登录，也不改变微软登录机制。
 
-### 无登录会话时
+登录材料不写入普通配置文件、环境变量、命令行或 Mod API。原生 Mod 共享游戏进程地址空间，
+不是安全隔离沙箱；仅加载可信 Mod。日志应只分享经过脱敏的运行状态和错误摘要。
 
-```text
-BMCBL 不创建安全会话
-→ BLoader 检测不到当前 Minecraft PID 的会话管道
-→ 不加载自定义 XUser Provider
-→ 不创建 MinHook
-→ 不修改 QueryApiImpl
-→ Microsoft 原版 Xbox 登录链路保持不变
-```
+详细职责、会话生命周期与回归边界见 [Windows 多账号架构](docs/xuser-auth-architecture.md) /
+[English guide](docs/XUSER_BRIDGE.md)。
 
-因此普通启动不会承担额外 Hook 成本，也不会因为 BMCBL 登录状态缺失或失效而破坏游戏原生登录。
+## 功能与实现文档
 
-### 支持范围
-
-XUser Bridge 当前只支持：
-
-- `Minecraft.Windows.exe` Win32 GDK 版本；
-- 由 BMCBL 使用 `CreateProcessW(CREATE_SUSPENDED)` 启动；
-- BMCBL 已取得有效的 Xbox/GDK 预认证会话。
-
-不支持：
-
-- UWP/AppContainer 版账号注入；
-- 通过环境变量、命令行、注册表或普通临时 JSON 传递登录凭证；
-- 把 BLoader 当作完整 `xgameruntime.dll` 替代品。
-
-## Token 与 Signature
-
-`XUserGetTokenAndSignatureAsync` 会根据请求 URL 选择对应 relying party：
-
-| 服务 | 默认 relying party |
+| 文档 | 内容 |
 | --- | --- |
-| Xbox Live / Presence | `http://xboxlive.com` |
-| Minecraft Multiplayer | `https://multiplayer.minecraft.net/` |
-| Realms | `https://pocket.realms.minecraft.net/` |
-| PlayFab | `https://b980a380.minecraft.playfabapi.com/` |
-| Xbox Licensing | `http://licensing.xboxlive.com` |
-
-BLoader 构造：
-
-```text
-Authorization: XBL3.0 x=<uhs>;<token>
-Signature: Base64(version + FILETIME timestamp + ECDSA-P256 signature)
-```
-
-签名摘要覆盖 HTTP Method、Path/Query、Authorization、签名策略要求的 Header 和请求 Body，使用 SHA-256 与 ECDSA P-256 生成 Xbox Proof-of-Possession Signature。
-
-## XUser 通信日志
-
-BLoader 会把 XUser/BMCBL 通信状态输出到结构化控制台和正常日志链路，包括：
-
-- BMCBL 当前 Minecraft PID 的 named-pipe 探测和连接状态；
-- Minecraft PID、父进程 PID、pipe server PID 校验；
-- transport protocol、时效窗口、payload 长度、SHA-256 校验结果；
-- 会话解析状态、公开 Gamertag、XUID、Token 路由数量、Privilege 数量；
-- System32 `xgameruntime.dll` 路径和 `QueryApiImpl` Hook 状态；
-- `QueryApiImpl` 路由到内置 XUser 或微软官方 Runtime；
-- 每次 Token/Signature 请求的 encoding、HTTP method、host、无 query 的 path、relying party、Header 名称、Body 大小、Token 剩余寿命；
-- PoP Signature 生成阶段、XAsync Begin/DoWork/GetResult/Cleanup、HRESULT 和结果 buffer 大小。
-
-日志不会记录 Token 内容、UHS、Authorization 正文、Signature 正文、ECC 私钥、完整请求 Body 或原始 pipe payload。URL query 也不会写入通信日志。
-
-## 安全模型
-
-登录材料不通过以下渠道传递：
-
-- Minecraft 环境变量；
-- 命令行参数；
-- 注册表；
-- 普通临时凭证文件；
-- BLoader Mod API。
-
-安全会话使用当前 Minecraft PID 派生的进程专用本地命名管道，并执行：
-
-- `PIPE_REJECT_REMOTE_CLIENTS`；
-- 受限 DACL；
-- BLoader 校验管道服务端 PID 必须是 Minecraft 父进程；
-- BMCBL 校验客户端 PID 必须是目标 Minecraft 进程；
-- 协议魔数、版本、目标 PID、启动器 PID、签发时间、失效时间、载荷长度和 SHA-256 校验；
-- 每次更新独立验证，只沿用启动时建立的连接，断开后不重连；
-- 私钥 Blob 导入 BCrypt 后立即清零；
-- Token、Authorization、Signature、请求 Body 和传输缓冲区按生命周期清零。
-
-运行期间，使用新版 BMCBL 启动单个托管实例后，可在账号管理中重新验证或切换托管账号。切换前请先保存并退出当前世界。BLoader 等待旧用户的退出回调和存档延迟完成，旧句柄仍归原用户。Windows 系统账号沿用官方登录流程，切换登录提供方仍需重启游戏。
-
-第三方 Mod 在安全会话消费并完成 Hook 初始化后才开始加载，不能通过正常 BLoader API 获得登录载荷。
-
-同进程边界仍需明确：具有任意内存扫描或 Hook 能力的恶意原生 Mod、管理员、SYSTEM 或内核程序，理论上仍能读取游戏进程中的短期数据。BLoader 的目标是消除可避免的环境变量、命令行、文件、注册表和 IPC 泄漏面，而不是在同一地址空间内提供硬件级隔离。
+| [运行时架构](docs/ARCHITECTURE.md) | 模块组织、引导、原生 Mod 生命周期、BMCBL 分工和验收 |
+| [Windows 多账号](docs/xuser-auth-architecture.md) | Windows 新版 GDK 在线能力、账号切换与安全边界 |
+| [自定义云存档](docs/CLOUD_SAVES.md) | 存储 provider、WebDAV / S3 / 文件夹、用户隔离、配置与独立增量快照 |
+| [加载失败排查](docs/LOADER_DIAGNOSTICS.md) | DLL 装载、依赖验证、故障诊断 |
+| [启动计时](docs/STARTUP_TIMING.md) | 引导阶段、原入口放行、启动耗时与内存统计 |
+| [内置披风模块](docs/COSMETICS.md) | 披风包格式及本地资源 |
+| [解包版兼容](docs/UNPACKAGED.md) | 受支持的 Win32 解包游戏兼容性 |
 
 ## 主要功能
 
@@ -124,6 +52,8 @@ BLoader 会把 XUser/BMCBL 通信状态输出到结构化控制台和正常日�
 - VEH/SEH/顶层异常过滤器和原生预加载崩溃归属；
 - 内置中英文 i18n；
 - 文件重定向；
+- Windows 新版 Win32 GDK 多账号会话与运行时重新验证；
+- 可选自定义云存档：WebDAV、S3 兼容服务与同步文件夹，默认按玩家隔离，支持 BMCBL 存档管理；
 - 内置披风模块（本地披风 + 默认开启的社区披风目录；可通过 `config.json` 的 `enable_community_capes=false` 单独关闭社区同步；披风包可选根级 `pack_icon.png`，社区披风在单独的原生列表中逐件展示并可直接装备，详见"内置披风模块"章节）；
 - 默认关闭的 WinSock2/NetherNet 网络 Hook；
 - 与 LeviLamina/PreLoader 共存时委托其原生 Mod 生命周期，避免双重装载。
@@ -139,7 +69,7 @@ default = []
 
 ## BLoader 与 LeviLamina 的独立 Mod 类型
 
-BLoader 的 BMCBL 内建集成（Cosmetics、文件重定向、XUser Bridge）仍由 Core 负责，不会被迁移到第三方 Mod。
+BLoader 的 BMCBL 内建集成（Cosmetics、文件重定向、XUser Bridge、自定义云存档）仍由 Core 负责，不会被迁移到第三方 Mod。
 
 运行时拥有严格独立的加载根目录和类型：
 
@@ -280,26 +210,11 @@ logs/bloader/startup-timing.jsonl (仅手动启用启动计时)
 
 1.17–1.19 的 legacy UWP 模式不创建上述文件，诊断改走控制台、`OutputDebugStringW` 和匿名内存管道。
 
-### XUser Bridge 判定顺序
+### 托管会话与云存档诊断
 
-有效 BMCBL 会话下，日志应依次出现类似：
-
-```text
-XUser Bridge 入口已执行
-BMCBL XUser pipe 已连接
-BMCBL XUser transport verified
-已从 BMCBL 进程专用管道接收并验证 Xbox 会话
-系统原生 xgameruntime.dll 已就绪
-已定位系统原生 QueryApiImpl
-XUser Bridge 已启用；仅接管官方 QueryApiImpl
-QueryApiImpl Hook 已首次命中
-QueryApiImpl 已请求 CLSID_XUserImpl；返回 BLoader 内置 Rust XUser
-XUser token/signature request | ...
-XUser request signature prepared | ...
-XUser token async provider | op=GetResult | result=S_OK | ...
-```
-
-若没有安全会话，日志会明确说明不主动加载系统 Runtime、不安装 Hook，并继续使用微软官方 XUser。
+排查账号问题优先核对 BMCBL 中所选账号与游戏当前状态，查看会话启用、重新验证和用户变更
+的结果摘要。没有有效托管会话时，官方登录仍可用。云存档连接单独检查；启动后探测失败会记录
+警告，游戏打开存储失败时会显示提示。分享日志前移除全部账号标识、私人地址和凭据。
 
 ## 配置
 
@@ -336,17 +251,23 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 
 XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。
 
-## 自定义云存档
+## 自定义云存档与增量备份
 
-设置 `enable_custom_cloud_saves=true` 后，BLoader 在 `QueryApiImpl` 中接管 `CLSID_XGameSaveImpl`，返回自研 `IXGameSaveImpl3`（61 槽 vtable）而不是官方 `XGameSaveImpl`：
+自定义云存档是 Windows Win32 GDK 的可选测试功能，默认关闭。游戏使用用户明确选择的
+存储，无需依赖本机官方 WGS 缓存：
 
-- 文件夹后端：数据保存在 `custom_cloud_saves_root/<configurationId>/containers/<hex(container)>/`：`meta.json` 记录显示名、修改时间、blob 列表与大小，`blobs/<hex(blobName)>` 保存原始 blob。容器名和 blob 名全部十六进制编码，不接受路径分隔符逃逸；`meta.json` 与 blob 文件均先写临时文件再替换；校验与配额检查在写入前完成。`custom_cloud_saves_root` 可指向本地目录、OneDrive/Syncthing 等同步目录、映射网络盘或 UNC 共享。
-- S3 后端：当 `custom_cloud_saves_s3_endpoint` 与 `custom_cloud_saves_s3_bucket` 非空时启用，通过 WinHTTP 访问 S3 兼容服务（仅 HTTPS，不跟随重定向或自动认证；支持 path-style 与 virtual-host 寻址、AWS SigV4 签名、`ListObjectsV2` 分页、GET/PUT/DELETE）。对象键布局与文件夹后端一致：`<prefix>/<configurationId>/containers/<hex(container)>/meta.json` 与 `.../blobs/<hex(blob)>`。
-- WebDAV 后端：当 `custom_cloud_saves_webdav_endpoint` 非空时优先启用，通过 WinHTTP 直接执行 `PROPFIND Depth:1`、`MKCOL`、`GET`、`PUT`、`DELETE`（Basic Auth），无需本地 WGS 缓存或镜像目录。路径布局与文件夹/S3 后端一致：`<prefix>/<configurationId>/containers/<hex(container)>/meta.json` 与 `.../blobs/<hex(blob)>`。
-- 凭据与连接：S3 和 WebDAV 的密钥对不经过 `config.json`。启动器将其用 AES-256-GCM 密封后存入 Windows 凭据管理器（服务名 `com.bmcbl.app.cloud-saves` 与 `com.bmcbl.app.cloud-saves.key`），并把凭据标识写入 `custom_cloud_saves_credential`；密封记录绑定后端类型与连接设置，连接设置变化后旧记录即失效。BLoader 启动后会探测一次连接，失败时记录警告；存储不可用时弹出一次提示，游戏再次访问时会重新连接。
-- 支持同步/异步初始化、配额查询、容器枚举/查询/创建/删除、blob 枚举/读取、事务性更新提交（`CreateUpdate` / `SubmitBlobWrite` / `SubmitBlobDelete` / `SubmitUpdate` / 异步版本）。异步操作经官方 `XThreading` 队列调度；配额超限在写入前拒绝，I/O 失败返回错误并保留旧元数据。
-- 与 BMCBL 托管账号的 XUser Bridge 并行工作：`CLSID_XUserImpl` 仍由 XUser Bridge 处理，`CLSID_XGameSaveImpl` 由此模块处理，其他 CLSID 原样交回官方运行时。未启用且无 BMCBL 会话时不会加载/挂钩 `xgameruntime.dll`，行为与原版 BLoader 一致。
-- 运行时热更新可改变根目录和新 provider 使用的配额；开关本身在启动时决定是否安装 Hook，修改后请重启游戏。自定义存储不读取也不修改官方 WGS 缓存。
+- **存储后端**：HTTPS WebDAV、S3 兼容对象存储、本地同步文件夹；支持选定存储、
+  连接检查、配额和单独玩家的存档范围。多账号隔离默认开启。
+- **游戏内存档**：BLoader 管理容器及数据块的查询、读写、更新和错误反馈。更新处理
+  游戏提出的实际变更，不要求每次保存都上传整份世界归档。
+- **安全配置**：远程凭据由 BMCBL 管理并保存于系统凭据库，地址和存储配置与凭据关联。
+  HTTPS 连接失败时报告错误，不静默改写其他位置。
+- **启动器管理**：BMCBL 可以从选定存储浏览、导出和备份自定义存档，也能读取本机官方 WGS
+  缓存中的存档副本。独立的地图增量快照复用已有数据块，支持校验与恢复到新位置。
+- **使用边界**：不会修改微软官方云端存档，不自动迁移官方存档或解决跨设备写入冲突；
+  切换账号/存储及备份恢复前先保存退出游戏。自定义云存档尚需更多真实游戏和存储环境验证。
+
+模块职责、数据流、配置、失败处理和测试范围见 [自定义云存档实现](docs/CLOUD_SAVES.md)。
 
 ## 内置披风模块
 

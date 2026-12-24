@@ -1,47 +1,47 @@
 # BMCBL XUser Bridge
 
-## Activation
+The bridge supports managed Xbox accounts in compatible Windows x64 Win32 GDK Minecraft builds.
+BMCBL remains responsible for account management and legitimate Microsoft/Xbox sign-in;
+BLoader handles the verified game session and its in-process user lifecycle.
 
-The bridge is available only in Win32 Minecraft builds that load `BLoader.dll` as a static import.
+## Compatibility and capabilities
 
-BMCBL creates `\\.\pipe\BMCBL.XUser.<minecraft-pid>` before resuming the suspended Win32 process. BLoader attempts to open that exact pipe during process attach.
+- BMCBL lets users sign in, save, switch, revalidate and remove multiple managed Xbox accounts.
+  The Windows system account retains the official sign-in path.
+- Profiles, gamer pictures, presence, friends and achievements have been restored in tested Windows
+  Win32 GDK game sessions. Availability remains subject to the game version, account permissions
+  and service connectivity; this is not a claim of compatibility with every build or service.
+- Compatible running managed instances can receive an account revalidation or update from BMCBL.
+  Save and leave the current world before switching accounts. Restart the game when switching
+  between the Windows system and managed sign-in providers.
+- The managed game-session path is not available for UWP/AppContainer or Linux/Proton.
 
-- Pipe absent: return immediately; do not resolve `xgameruntime.dll`, do not initialize MinHook, and do not alter official Microsoft login.
-- Pipe present but validation fails: reject the session and preserve official Microsoft login.
-- Valid session: import the short-lived pre-authentication document, install one hook on `xgameruntime.dll!QueryApiImpl`, and intercept only `CLSID_XUserImpl`.
+## Responsibilities and lifetime
 
-UWP launches do not create the pipe and therefore never activate the bridge.
+BMCBL owns the selected account, validates the authorized session for the current game, manages
+the account catalog and selects the GDK player's data directory. BLoader owns the associated
+in-process session, user lifecycle and asynchronous result ownership. It is not an account issuer,
+a complete replacement for Microsoft's runtime, or a service authorization provider.
 
-## Transport validation
+Without an eligible managed session, normal official sign-in remains available. When an account
+is revalidated or changed, the current game connection is checked before accepting the update.
+Previous user handles and pending operations remain associated with that user; they must not
+be reassigned to the next user. The connection is retired when the game exits.
 
-The fixed transport header contains:
+Custom cloud saves are controlled separately and use the user's explicitly configured storage.
+See [Custom cloud saves](CLOUD_SAVES.md) for the storage provider and backup boundary.
 
-- protocol magic and version;
-- target Minecraft PID;
-- launcher PID;
-- issue and expiry times;
-- bounded payload length;
-- SHA-256 payload digest.
+## Security and validation
 
-BLoader also verifies that the pipe server PID equals the Minecraft parent process. BMCBL verifies the connected pipe client PID equals the newly created Minecraft PID.
+Use only accounts and game instances you are authorized to access. Sensitive sign-in material
+must not be published through command lines, ordinary configuration files, Mod APIs or diagnostics.
+The local communication and identity checks reduce avoidable exposure; native mods share the game
+address space and are not a security sandbox. Install only trusted mods.
 
-No access token, private key, profile identifier, activation flag, or file path is placed in the child environment or command line.
+Validation requires real game runs with separate test accounts: the system sign-in path,
+managed account identity and online features, switching after leaving a world, revalidation,
+failure reporting and restart. A successful build or launch log is not proof that every Xbox
+service or Minecraft version works.
 
-## Hook boundary
-
-Only `QueryApiImpl` is detoured. Requests for runtime classes other than `CLSID_XUserImpl` call the original Microsoft trampoline unchanged. All other XGameRuntime exports are never replaced by BLoader.
-
-## Xbox request signing
-
-`XUserGetTokenAndSignatureAsync` and its UTF-16 variant return both:
-
-- `XBL3.0 x=<user-hash>;<token>` authorization data;
-- a Base64 Xbox proof-of-possession Signature.
-
-The signed stream contains policy version, Windows FILETIME timestamp, uppercase HTTP method, absolute request path and query, Authorization value, policy-selected header values, and exact body bytes, with the required NUL separators. BLoader hashes the stream with SHA-256 and signs the digest with the session P-256 device key through Windows BCrypt.
-
-This is required for Presence, friends/activity information, and other Xbox Live title-service requests that reject unsigned proof-of-possession traffic.
-
-## Process boundary
-
-The transport removes credentials from environment variables, command lines, registry values, and temporary files. It cannot protect credentials from malicious code already running inside the Minecraft process with equivalent memory access. For this reason BLoader consumes the session before loading third-party Mods and clears transport and request buffers as soon as they are no longer needed.
+See the [Chinese architecture and regression guide](xuser-auth-architecture.md) and
+[Runtime architecture](ARCHITECTURE.md).

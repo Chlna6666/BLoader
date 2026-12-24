@@ -1,45 +1,75 @@
-# XUser / Microsoft Runtime Auth Architecture
+# Windows 新版 GDK 多账号架构
 
-## 设计边界
+BMCBL 与 BLoader 协作，使 Windows 系统 Xbox 账号和多个 BMCBL 托管账号能够在明确选择的
+兼容 Win32 GDK 实例中使用。用户须正常登录本人有权使用的账号；该能力不提供离线账号模拟、
+授权替代或自动取得游戏许可。
 
-BLoader 把“用户身份”和“Microsoft Runtime 认证能力”分成两个独立层：
+## 支持范围
 
-1. **Virtual XUser Provider**：由 BLoader 拥有，向 Minecraft 暴露 BMCBL 选择的账号 B，包括 XUID、Gamertag、LocalId、生命周期与变更事件。
-2. **Microsoft Auth Capability Adapter**：仅复用官方 Runtime 的 Device、Title、XSTS 与请求签名能力，不把 Windows native 用户 A 当成 B 的 backing identity。
+| 功能 | 状态和边界 |
+| --- | --- |
+| 登录、保存、切换、重新验证、移除 | BMCBL 账号管理负责；可保留多个已登录托管账号 |
+| Windows 新版 Win32 GDK 托管账号在线状态 | 已有真实游戏验证恢复个人资料、头像、在线状态、好友和成就；仍受游戏版本、账号权限和服务可用性影响 |
+| 运行中的托管游戏 | 支持通过新版 BMCBL 重新验证和更新兼容单实例的托管会话；切换前先保存并离开当前世界 |
+| Windows 系统账号 | 保留微软官方登录；在系统与托管登录提供方间切换时请重启游戏 |
+| UWP / AppContainer | 不支持 BLoader 的托管登录会话 |
+| Linux / Proton | 不使用 Windows BLoader 托管会话路径，由 BMCBL 的 Linux 适配负责 |
 
-## Token 语义
+当前实现已合入 BLoader 0.2.129 对应主分支。该结论不意味着所有 Win32 GDK 版本均已逐一完成
+实机回归，也不承诺 Realms、商城、联机等所有服务在所有账号和版本上可用。
 
-目标 pre-XSTS 聚合必须满足：
+## 职责分层
+
+- **BMCBL 账号管理**：正常 Microsoft / Xbox 登录，保存已授权的账号，执行所选账号的重新验证，
+  拒绝过期或与所选用户不匹配的会话。切换 GDK 玩家目录，并负责显示当前账号及失败状态。
+- **BLoader 运行时会话层**（`src/bootstrap/xuser_bridge/`）：仅在当前兼容启动实例具有
+  有效会话时启用。维护当前用户和游戏运行时状态、会话生命周期、异步结果的归属与错误反馈。
+  不负责保存账号列表，也不接受第三方 Mod 提供的登录材料。
+- **用户生命周期层**（`xuser_lifecycle.rs`）：协调用户变更和待完成的异步操作，
+  管理回调、旧用户退出与新用户状态发布。头像、用户信息和在线请求依赖实际已认证账号；
+  不能把一个账号的结果当成另一个账号的结果。
+- **官方服务**：登录权限、游戏许可、好友、成就及服务状态由相应服务判定。BLoader 不改变
+  Microsoft / Xbox 服务端的授权要求。
+
+用户可感知的状态流为：
 
 ```text
-DeviceToken = Microsoft Runtime official device credential
-TitleToken  = Microsoft Runtime official Minecraft title credential
-UserTokens  = BMCBL raw UToken(B)
-
-XSTS = Microsoft XSTS authorize(DeviceToken, TitleToken, UserTokens(B))
+选择已经登录的账号 → 重新验证 → 准备当前实例的会话
+                         ├─ 失败：反馈错误，要求重新登录或重试
+                         └─ 成功：启动兼容游戏／更新运行中的托管会话
+                                     → 用户状态更新
+                                     → 保存、退出并释放该会话
 ```
 
-因此不能在最终 XSTS 已经产生之后再替换 UToken，也不能直接复用不同账号 A 的最终 XSTS。
+## 生命周期与一致性
 
-## 路由规则
+- 无有效托管会话时，保留微软官方登录路径。云存档开关与登录分开管理。
+- 启动中的会话必须对应本次启动及所选账号。运行时更新也必须重新验证，避免并发切换、
+  已退出进程或过期会话覆盖当前选择。
+- 更新同一用户与切换不同用户是两种生命周期事件。切换前应保存并退出当前世界；
+  旧用户句柄和其进行中的操作仍归原用户，结束后才释放。旧结果不得发布到新账号。
+- 进程退出后不保留该游戏连接。恢复登录失败时显示错误或请求重新验证，不将失败表述为成功。
+- 自定义云存档按用户身份和存储配置建立独立范围，详见 [云存档实现](CLOUD_SAVES.md)；
+  它既不替换 Xbox 登录，也不能保证官方云存档自动迁移。
 
-### Windows native 用户与 B 相同
+## 安全与日志边界
 
-BLoader 可使用经过 XUID 二次验证的 native XUser 作为 **same-identity capability fast path**。Minecraft 仍看到 synthetic XUser，native handle 不对外暴露。
+登录凭据由相应的系统安全机制和进程内必要生命周期管理，不在命令行、普通配置文件、Mod API
+或诊断日志中传递。受限制的本地通信、身份一致性校验、时效校验及失败清理是基本约束。
+原生 Mod 共享游戏进程地址空间，不属于凭据隔离沙箱；仅安装信任的 Mod。
 
-### Windows native 用户 A 与 B 不同
+日常日志关注会话启用/未启用、重新验证结果、用户状态变更和异步错误。共享诊断前移除
+真实账号标识、地址和私有路径，不输出会话正文、授权头、密钥或请求内容。
 
-A 不能进入正常最终 Token 返回路径。A 只允许临时触发 pre-XSTS capability probe，以帮助定位 Microsoft Runtime 的内部聚合 ABI；其最终 Token 结果必须丢弃。
+## 回归检查
 
-### Windows 没有系统 Xbox 用户
+在独立测试实例及本人账号中验证以下项目：
 
-Virtual XUser(B) 仍然成立。认证层必须最终能够直接调用/驱动 pre-XSTS capability path，而不能依赖 interactive `XUserAddAsync` 建立 backing user。ABI 未解析前保持 fail-closed。
+1. Windows 系统账号在未启用托管会话时仍走官方登录。
+2. 两个托管账号分别登录后，头像、在线状态、好友及成就展示与当前账号一致。
+3. 保存并离开世界，再在账号管理重新验证或切换；确认旧会话不覆盖新账号状态，
+   游戏目录和自定义存档范围不交叉。系统账号与托管账号间切换后重启验证。
+4. 网络失败、会话失效或游戏退出后均反馈实际状态；重新登录成功才能恢复受影响功能。
+5. 游戏版本升级后复核真实界面与注销/重启，而不是仅判断启动日志出现或编译通过。
 
-## 不变量
-
-- Minecraft 的公开 XUser 身份始终是 BLoader Virtual XUser(B)。
-- 不同 XUID 的 native handle 永远不能进入正常 `XUserGetTokenAndSignature*` 返回路径。
-- native capability probe 永远不把最终 XSTS 返回给 Minecraft。
-- BMCBL 只提供 B 的原始 UToken；refresh token 不进入 Minecraft 进程。
-- Microsoft Runtime 继续负责官方 DeviceToken、TitleToken、XSTS 与 Signature。
-- pre-XSTS 注入必须发生在 `xsts/authorize` 的 `UserTokens` 聚合之前。
+英文概述见 [XUser Bridge](XUSER_BRIDGE.md)。
