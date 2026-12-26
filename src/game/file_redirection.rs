@@ -158,6 +158,8 @@ struct RuntimeRule {
     target: String,
     target_namespace: WindowsNamespace,
     directory: bool,
+    // Existing skin-pack input, not a data directory the loader may provision.
+    existing_pack_manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +172,22 @@ enum WindowsNamespace {
 struct RedirectedWidePath {
     path: String,
     wide: Vec<u16>,
+    auto_create_parent: bool,
+}
+
+struct MappedRedirect {
+    path: String,
+    auto_create_parent: bool,
+}
+
+impl MappedRedirect {
+    fn into_wide(self) -> RedirectedWidePath {
+        RedirectedWidePath {
+            wide: wide_null(&self.path),
+            path: self.path,
+            auto_create_parent: self.auto_create_parent,
+        }
+    }
 }
 
 struct NtRedirectContext {
@@ -244,7 +262,11 @@ pub fn install(config: &Config, game_dir: &Path) -> bool {
         "file-redirection",
         &format!(
             "file redirection active mode={} rules={} custom={} hooks={installed}",
-            if config.enable_redirection { "instance-data" } else { "custom-only" },
+            if config.enable_redirection {
+                "instance-data"
+            } else {
+                "custom-only"
+            },
             rule_count,
             config.file_redirections.len()
         ),
@@ -268,7 +290,9 @@ impl RedirectionState {
                 &redirection.source,
                 &redirection.target,
                 directory,
-            ) {
+            )
+            .and_then(RuntimeRule::with_existing_pack_requirement)
+            {
                 rules.push(rule);
             }
         }
@@ -309,15 +333,18 @@ impl RedirectionState {
         }
     }
 
+    #[cfg(test)]
     fn redirect_path(&self, requested: &str) -> Option<String> {
         self.redirect_path_impl(requested, true)
+            .map(|mapped| mapped.path)
     }
 
     fn redirect_absolute_path(&self, requested: &str) -> Option<String> {
         self.redirect_path_impl(requested, false)
+            .map(|mapped| mapped.path)
     }
 
-    fn redirect_path_impl(&self, requested: &str, allow_relative: bool) -> Option<String> {
+    fn redirect_path_impl(&self, requested: &str, allow_relative: bool) -> Option<MappedRedirect> {
         if self.rules.is_empty() {
             return None;
         }
@@ -341,20 +368,28 @@ impl RedirectionState {
             ))
         };
         let rule = self.match_rule(&requested)?;
+        // A pack can be removed after the launcher writes its config, or even
+        // after this rule set is published. Do not revive it on a later access.
+        if let Some(manifest) = &rule.existing_pack_manifest {
+            if !std::fs::metadata(manifest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return None;
+            }
+        }
         let namespace = if input_namespace == WindowsNamespace::None {
             rule.target_namespace
         } else {
             input_namespace
         };
         let suffix = requested.get(rule.source.len()..)?;
-        if suffix.is_empty() {
-            Some(apply_windows_namespace(namespace, &rule.target))
+        let path = if suffix.is_empty() {
+            apply_windows_namespace(namespace, &rule.target)
         } else {
-            Some(apply_windows_namespace(
-                namespace,
-                &format!("{}{suffix}", rule.target),
-            ))
-        }
+            apply_windows_namespace(namespace, &format!("{}{suffix}", rule.target))
+        };
+        Some(MappedRedirect {
+            path,
+            auto_create_parent: rule.existing_pack_manifest.is_none(),
+        })
     }
 
     fn match_rule(&self, path: &str) -> Option<&RuntimeRule> {
@@ -401,8 +436,93 @@ impl RuntimeRule {
             target,
             target_namespace,
             directory,
+            existing_pack_manifest: None,
         })
     }
+
+    fn with_existing_pack_requirement(mut self) -> Option<Self> {
+        const VANILLA_SOURCE: &str = r"data\skin_packs\vanilla";
+        if self.source_key != VANILLA_SOURCE
+            && !self.source_key.ends_with(r"\data\skin_packs\vanilla")
+        {
+            return Some(self);
+        }
+        let manifest = Path::new(&self.target).join("manifest.json");
+        if !self.directory || !usable_skin_manifest(&manifest) {
+            logging::scoped_info_message(
+                "file-redirection",
+                &format!(
+                    "skin pack unavailable; retaining vanilla resources | target={}",
+                    self.target
+                ),
+            );
+            return None;
+        }
+        self.existing_pack_manifest = Some(manifest);
+        Some(self)
+    }
+}
+
+fn usable_skin_manifest(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // Match BMCBL's admission of BOM-prefixed and JSON-with-comments skin packs.
+    let raw = raw.trim_start_matches('\u{feff}');
+    let parsed = serde_json::from_str::<serde_json::Value>(raw)
+        .or_else(|_| serde_json::from_str(&strip_manifest_comments(raw)));
+    parsed.is_ok_and(|manifest| {
+        manifest
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+    })
+}
+
+fn strip_manifest_comments(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            output.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    output.push(next);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+        } else if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            break;
+                        }
+                    }
+                    output.push('\n');
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '*' && chars.next_if_eq(&'/').is_some() {
+                            break;
+                        }
+                    }
+                    output.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        output.push(c);
+    }
+    output
 }
 
 /// Resolve the same data root as the game, without creating rule targets or installing hooks.
@@ -471,6 +591,9 @@ fn push_runtime_rule(rules: &mut Vec<RuntimeRule>, source: &Path, target: &str) 
 
 fn prepare_rule_targets(state: &RedirectionState) {
     for rule in &state.rules {
+        if rule.existing_pack_manifest.is_some() {
+            continue;
+        }
         let target = Path::new(&rule.target);
         let directory = if rule.directory {
             Some(target)
@@ -816,6 +939,9 @@ fn prepare_redirect_parent(
     let Some(redirected) = redirected else {
         return;
     };
+    if !redirected.auto_create_parent {
+        return;
+    }
     let (_, target) = split_windows_namespace(&redirected.path);
     let target = Path::new(target.as_ref());
     let Some(parent) = target.parent() else {
@@ -931,7 +1057,9 @@ fn log_redirected_create_result(
             if source_kind == "directory" && target_kind == "directory" {
                 logging::scoped_debug_message(
                     "file-redirection",
-                    &format!("directory opened without FILE_FLAG_BACKUP_SEMANTICS {details} {kinds}"),
+                    &format!(
+                        "directory opened without FILE_FLAG_BACKUP_SEMANTICS {details} {kinds}"
+                    ),
                 );
             } else {
                 logging::scoped_warn_message(
@@ -1375,12 +1503,11 @@ fn redirect_pcwstr(api: &str, path: PCWSTR) -> Option<RedirectedWidePath> {
     }
 
     let requested = unsafe { path.to_string().ok()? };
-    let redirected = REDIRECTION_STATE.get()?.redirect_path(&requested)?;
-    log_redirect(api, &requested, &redirected);
-    Some(RedirectedWidePath {
-        path: redirected.clone(),
-        wide: wide_null(&redirected),
-    })
+    let redirected = REDIRECTION_STATE
+        .get()?
+        .redirect_path_impl(&requested, true)?;
+    log_redirect(api, &requested, &redirected.path);
+    Some(redirected.into_wide())
 }
 
 fn redirected_pcwstr(original: PCWSTR, redirected: Option<&RedirectedWidePath>) -> PCWSTR {
@@ -1515,17 +1642,67 @@ fn wide_null(path: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
+    struct PackFixture(PathBuf);
+
+    impl PackFixture {
+        fn new() -> Self {
+            let path = env::temp_dir().join(format!(
+                "bloader-redirect-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn config(&self, target: &Path) -> Config {
+            let mut config = Config::default();
+            config
+                .file_redirections
+                .push(crate::config::FileRedirectionConfig {
+                    source: r"data\skin_packs\vanilla".into(),
+                    target: target.to_string_lossy().into_owned(),
+                    kind: Some("directory".into()),
+                });
+            config
+        }
+
+        fn state(&self, config: &Config) -> RedirectionState {
+            RedirectionState::from_config(config, &self.0)
+        }
+    }
+
+    impl Drop for PackFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn audit_destination_tracks_isolation_without_creating_directories() {
         let game = Path::new(r"C:\BLoader-preflight-fixture");
         let mut config = Config::default();
-        let Some(appdata) = env::var_os("APPDATA") else { return };
+        let Some(appdata) = env::var_os("APPDATA") else {
+            return;
+        };
         let edition = "Minecraft Bedrock Preview";
-        assert_eq!(audit_root(&config, game, edition), Some(PathBuf::from(appdata).join(edition)));
+        assert_eq!(
+            audit_root(&config, game, edition),
+            Some(PathBuf::from(appdata).join(edition))
+        );
         config.enable_redirection = true;
-        assert_eq!(audit_root(&config, game, edition), Some(game.join("Minecraft Bedrock")));
+        assert_eq!(
+            audit_root(&config, game, edition),
+            Some(game.join("Minecraft Bedrock"))
+        );
         config.redirection_root = "Custom".into();
-        assert_eq!(audit_root(&config, game, edition), Some(game.join("Custom")));
+        assert_eq!(
+            audit_root(&config, game, edition),
+            Some(game.join("Custom"))
+        );
     }
 
     fn state_with_rule(source: &str, target: &str) -> RedirectionState {
@@ -1714,12 +1891,10 @@ mod tests {
             r"C:\BMCBL\versions\26.40\Minecraft Bedrock",
         );
         for name in ["persona", "skin_packs"] {
-            let original = format!(
-                r"C:\Users\Tester\AppData\Roaming\Minecraft Bedrock\premium_cache\{name}"
-            );
-            let expected = format!(
-                r"C:\BMCBL\versions\26.40\Minecraft Bedrock\premium_cache\{name}"
-            );
+            let original =
+                format!(r"C:\Users\Tester\AppData\Roaming\Minecraft Bedrock\premium_cache\{name}");
+            let expected =
+                format!(r"C:\BMCBL\versions\26.40\Minecraft Bedrock\premium_cache\{name}");
             assert_eq!(state.redirect_path(&original), Some(expected));
         }
     }
@@ -1731,29 +1906,140 @@ mod tests {
         let state = RedirectionState::from_config(&config, Path::new(r"C:\BMCBL\versions\26.40"));
         assert!(state.rules.is_empty());
         assert_eq!(
-            state.redirect_path(r"C:\Users\Tester\AppData\Roaming\Minecraft Bedrock\premium_cache\persona"),
+            state.redirect_path(
+                r"C:\Users\Tester\AppData\Roaming\Minecraft Bedrock\premium_cache\persona"
+            ),
             None
         );
     }
 
     #[test]
     fn custom_rules_do_not_require_data_root_redirection() {
-        let mut config = Config::default();
-        config.enable_redirection = false;
+        let fixture = PackFixture::new();
+        let pack = fixture.0.join("custom");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("manifest.json"), r#"{"format_version":1}"#).unwrap();
+        let config = fixture.config(&pack);
+        assert!(!config.enable_redirection);
+        let state = fixture.state(&config);
+        assert_eq!(state.rules.len(), 1);
+        assert_eq!(
+            state.redirect_path(r"data\skin_packs\vanilla\skins.json"),
+            Some(pack.join("skins.json").to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn missing_skin_pack_does_not_create_a_directory_even_with_legacy_rule() {
+        let fixture = PackFixture::new();
+        let pack = fixture.0.join("skin_packs").join("skinpack (56)");
+        let mut config = fixture.config(&pack);
+        // Absolute, alternate-slash, normalized source forms also use the
+        // existing-only policy (including an old installation path).
+        config.file_redirections[0].source = r"C:/OldGame/data/SKIN_PACKS/temp/../vanilla/".into();
+        config.vanilla_skin_pack_redirect = Some(pack.to_string_lossy().into_owned());
+        let state = fixture.state(&config);
+        assert!(state.rules.is_empty());
+        prepare_rule_targets(&state);
+        assert!(!pack.exists());
+        assert!(!pack.parent().unwrap().exists());
+        assert!(
+            state
+                .redirect_path(r"C:\OldGame\data\skin_packs\vanilla\manifest.json")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn skin_pack_needs_nonempty_valid_manifest_but_preserves_placeholders() {
+        let fixture = PackFixture::new();
+        let pack = fixture.0.join("skinpack");
+        std::fs::create_dir(&pack).unwrap();
+        let manifest = pack.join("manifest.json");
+        let config = fixture.config(&pack);
+        assert!(fixture.state(&config).rules.is_empty());
+        for invalid in [
+            "",
+            " \r\n",
+            "\u{feff} // comment only\n",
+            "{}",
+            "[]",
+            "{broken",
+        ] {
+            std::fs::write(&manifest, invalid).unwrap();
+            let state = fixture.state(&config);
+            assert!(
+                state.rules.is_empty(),
+                "unexpected redirect for {invalid:?}"
+            );
+            prepare_rule_targets(&state);
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), invalid);
+        }
+        let valid = "\u{feff} /*pack*/ {\"format_version\":1,\"name\":\"// literal\"}";
+        std::fs::write(&manifest, valid).unwrap();
+        let state = fixture.state(&config);
+        assert_eq!(state.rules.len(), 1);
+        prepare_rule_targets(&state);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), valid);
+    }
+
+    #[test]
+    fn removed_skin_pack_is_not_recreated_by_startup_or_previously_mapped_file() {
+        let fixture = PackFixture::new();
+        let pack = fixture.0.join("custom");
+        std::fs::create_dir(&pack).unwrap();
+        let manifest = pack.join("manifest.json");
+        std::fs::write(&manifest, r#"{"format_version":1}"#).unwrap();
+        let state = fixture.state(&fixture.config(&pack));
+        let source = r"data\skin_packs\vanilla\textures\skin.png";
+        // Even an open/create already mapped before the target disappears
+        // cannot cause BLoader to provision the missing parent directory.
+        let mapped = state.redirect_path_impl(source, true).unwrap().into_wide();
+        assert!(!mapped.auto_create_parent);
+        prepare_redirect_parent("fixture", Some(&mapped), 4);
+        assert!(!pack.join("textures").exists());
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::remove_dir(&pack).unwrap();
+        prepare_rule_targets(&state);
+        prepare_redirect_parent("fixture", Some(&mapped), 4);
+        assert!(!pack.exists());
+        assert!(state.redirect_path(source).is_none());
+        assert!(
+            state
+                .redirect_absolute_path(&fixture.0.join(source).to_string_lossy())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ordinary_data_roots_and_custom_file_parents_are_still_prepared() {
+        let fixture = PackFixture::new();
+        let pack = fixture.0.join("missing-pack");
+        let mut config = fixture.config(&pack);
+        config.enable_redirection = true;
+        let data_root = fixture.0.join("isolated");
+        config.redirection_root = data_root.to_string_lossy().into_owned();
+        let output = fixture.0.join("output").join("data.json");
         config
             .file_redirections
             .push(crate::config::FileRedirectionConfig {
-                source: r"data\skin_packs\vanilla".to_string(),
-                target: r"C:\BMCBL\skin_packs\custom".to_string(),
-                kind: Some("directory".to_string()),
+                source: "data.json".into(),
+                target: output.to_string_lossy().into_owned(),
+                kind: Some("file".into()),
             });
-
-        let state = RedirectionState::from_config(&config, Path::new(r"C:\Games\Minecraft"));
-
-        assert_eq!(state.rules.len(), 1);
-        assert_eq!(
-            state.redirect_path(r"C:\Games\Minecraft\data\skin_packs\vanilla\skins.json"),
-            Some(r"C:\BMCBL\skin_packs\custom\skins.json".to_string())
-        );
+        let state = fixture.state(&config);
+        prepare_rule_targets(&state);
+        assert!(data_root.is_dir());
+        assert!(output.parent().unwrap().is_dir());
+        assert!(!output.exists());
+        assert!(!pack.exists());
+        let mapped = state
+            .redirect_path_impl("data.json", true)
+            .unwrap()
+            .into_wide();
+        assert!(mapped.auto_create_parent);
+        std::fs::remove_dir(output.parent().unwrap()).unwrap();
+        prepare_redirect_parent("fixture", Some(&mapped), 4);
+        assert!(output.parent().unwrap().is_dir());
     }
 }
