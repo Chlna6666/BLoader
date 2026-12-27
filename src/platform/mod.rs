@@ -13,3 +13,4 @@ pub mod runtime_environment;
 pub mod startup_diagnostics;
 pub mod text_encoding;
 pub mod utils;
+mod msvc_intrinsics;

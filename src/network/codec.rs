@@ -1,6 +1,5 @@
 //! Bounded decoding of HTTP entities. Encoding is only removed from the
 //! synthetic headers if replacement of a complete entity succeeded.
-use super::response::{self, Rule};
 use std::io::Read;
 use std::path::Path;
 
@@ -59,27 +58,6 @@ pub fn decode(source: &[u8], kind: Encoding, limit: usize) -> Result<Vec<u8>, St
         Encoding::Brotli => take_bounded(brotli::Decompressor::new(source, 4096), limit),
     }
 }
-pub fn rewrite(
-    root: &Path,
-    rule: &Rule,
-    request: &[u8],
-    source: &[u8],
-    encoding: Encoding,
-    limit: usize,
-) -> Result<Option<Modified>, String> {
-    let decoded = decode(source, encoding, limit)?;
-    let Some(body) = response::overlay(root, rule, request, &decoded)? else {
-        return Ok(None);
-    };
-    if body.len() > limit {
-        return Err("local overlay exceeds capture limit".into());
-    }
-    Ok(Some(Modified {
-        body,
-        strip_encoding: encoding != Encoding::Identity,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

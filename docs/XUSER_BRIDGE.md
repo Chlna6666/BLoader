@@ -14,7 +14,19 @@ BLoader handles the verified game session and its in-process user lifecycle.
 - Compatible running managed instances can receive an account revalidation or update from BMCBL.
   Save and leave the current world before switching accounts. Restart the game when switching
   between the Windows system and managed sign-in providers.
-- The managed game-session path is not available for UWP/AppContainer or Linux/Proton.
+- The managed game-session path is not available for UWP/AppContainer. On Linux, the UMU
+  (RoundMCDev GDK-Proton) runner receives a small one-time bootstrap frame (abstract Unix
+  socket name plus a random key) pre-filled into an anonymous stderr pipe that survives Steam
+  Runtime container setup through the runner's stderr fd (Proton log redirection is disabled
+  for managed launches so the game keeps that stderr pipe). BLoader reopens its own fd 2
+  read-only through procfs, verifies the bootstrap frame, connects to the launcher's
+  kernel-local abstract socket (same-user check plus key proof), receives and validates the
+  framed session payload, keeps draining runner stderr into
+  `logs/bloader/compat-stderr.log`, and forwards the payload in-process to the Rust
+  `xgameruntime.dll` bundled with BMCBL. Nothing is written to the Wine registry, environment,
+  command line, or temporary files. The session document may also carry launcher-only fields
+  (the sealed custom cloud-save record); the runtime ignores them and BLoader reads them before
+  the handoff. Other ProtonGDK sources do not enable this path yet.
 
 ## Responsibilities and lifetime
 

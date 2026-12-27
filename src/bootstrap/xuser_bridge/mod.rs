@@ -42,6 +42,7 @@ static QUERY_HOOK_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static XUSER_QUERY_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static XGAMESAVE_QUERY_FIRST_CALL: AtomicBool = AtomicBool::new(false);
 static PENDING_LOGS: OnceLock<Mutex<Vec<PendingLog>>> = OnceLock::new();
+static HOST_RUNTIME_HANDLES_XUSER: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 enum BridgeLogLevel {
@@ -86,9 +87,13 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
         return;
     }
 
-    let (session, updates) = match ipc::receive_session() {
-        Ok(Some((session, updates))) => (Some(session), Some(updates)),
-        Ok(None) => (None, None),
+    let (session, updates, raw_payload) = match ipc::receive_session() {
+        Ok(Some(received)) => (
+            Some(received.session),
+            received.updates,
+            received.raw_payload,
+        ),
+        Ok(None) => (None, None, None),
         Err(error) => {
             bridge_warn(&format!(
                 "BMCBL 安全会话验证失败；系统原生 xgameruntime.dll 将继续提供 XUser 登录 | reason={error}"
@@ -96,9 +101,14 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
             if !custom_saves {
                 return;
             }
-            (None, None)
+            (None, None, None)
         }
     };
+    // Launcher-only fields ride in the verified session document; the runtime
+    // ignores them, so read them before the handoff.
+    if let Some(payload) = raw_payload.as_deref() {
+        cloud_saves::receive_handoff(payload);
+    }
 
     if session.is_none() && !custom_saves {
         bridge_info(&official_runtime_passthrough_message());
@@ -111,8 +121,31 @@ pub fn initialize_before_mods(config: &crate::config::Config) {
         .unwrap_or_else(|| "native-user".to_string());
     if session.is_some() {
         bridge_info(&format!(
-            "已从 BMCBL 进程专用管道接收并验证 Xbox 会话 | xbox_gamertag={gamertag} | next=load-official-runtime-and-hook"
+            "已从 BMCBL 安全通道接收并验证 Xbox 会话 | xbox_gamertag={gamertag}"
         ));
+    }
+    if let Some(payload) = raw_payload.as_deref() {
+        match forward_session_to_runtime(payload) {
+            Ok(true) => {
+                HOST_RUNTIME_HANDLES_XUSER.store(true, Ordering::Release);
+                bridge_info(&format!(
+                    "已将已验证的托管会话转交给进程内 Rust xgameruntime.dll | xbox_gamertag={gamertag}"
+                ));
+                if !custom_saves {
+                    if let Some(updates) = updates {
+                        updates.listen();
+                    }
+                    bridge_info("Rust xgameruntime.dll 提供完整 XUser/成就/在线状态；BLoader 不重复接管 XUser");
+                    return;
+                }
+            }
+            Ok(false) => bridge_info(
+                "当前 xgameruntime.dll 未导出 XGameRuntimeSetHostSession；回退到 BLoader 内置 Rust XUser 桥接",
+            ),
+            Err(error) => bridge_warn(&format!(
+                "托管会话转交给 xgameruntime.dll 失败；回退到 BLoader 内置 Rust XUser 桥接 | reason={error}"
+            )),
+        }
     }
     if custom_saves {
         bridge_info("自定义云存档已启用；QueryApiImpl 将接管 CLSID_XGameSaveImpl");
@@ -265,6 +298,46 @@ pub(crate) fn set_test_original_query(address: usize) -> bool {
     ORIGINAL_QUERY_API.set(address).is_ok()
 }
 
+/// Whether the bundled Rust runtime owns XUser and must receive account
+/// session updates over its own handoff export.
+pub(super) fn host_runtime_handles_xuser() -> bool {
+    HOST_RUNTIME_HANDLES_XUSER.load(Ordering::Acquire)
+}
+
+pub(super) fn forward_session_to_runtime(payload: &[u8]) -> Result<bool, String> {
+    let module_name = wide("xgameruntime.dll");
+    let mut module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        module = unsafe {
+            LoadLibraryExW(
+                module_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err("unable to load xgameruntime.dll from System32".to_string());
+        }
+    }
+    let runtime_path = module_path(module)?;
+    verify_system_runtime_path(&runtime_path)?;
+    let target = unsafe { GetProcAddress(module, b"XGameRuntimeSetHostSession\0".as_ptr()) };
+    if target.is_null() {
+        return Ok(false);
+    }
+    type SetHostSessionFn = unsafe extern "system" fn(*const u8, usize) -> i32;
+    let function: SetHostSessionFn = unsafe { mem::transmute(target) };
+    let status = unsafe { function(payload.as_ptr(), payload.len()) };
+    if status >= 0 {
+        Ok(true)
+    } else {
+        Err(format!(
+            "XGameRuntimeSetHostSession returned HRESULT 0x{:08X}",
+            status as u32
+        ))
+    }
+}
+
 unsafe extern "system" fn query_api_hook(
     runtime_class_id: *const Guid,
     interface_id: *const Guid,
@@ -281,7 +354,10 @@ unsafe extern "system" fn query_api_hook(
         out.write(ptr::null_mut());
     }
 
-    if unsafe { *runtime_class_id } == CLSID_XUSER_IMPL && session().is_some() {
+    if unsafe { *runtime_class_id } == CLSID_XUSER_IMPL
+        && session().is_some()
+        && !HOST_RUNTIME_HANDLES_XUSER.load(Ordering::Acquire)
+    {
         if !XUSER_QUERY_FIRST_CALL.swap(true, Ordering::AcqRel) {
             let gamertag = session()
                 .map(|session| sanitize_gamertag(&session.gamertag))

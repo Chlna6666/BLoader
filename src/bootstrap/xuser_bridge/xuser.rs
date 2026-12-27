@@ -529,8 +529,16 @@ unsafe extern "system" fn get_gamertag(
         return E_INVALIDARG;
     };
     let value = match component {
-        0 | 1 | 3 => current.gamertag.as_str(),
-        2 => "",
+        0 => current.gamertag.as_str(),
+        1 => current
+            .modern_gamertag
+            .as_deref()
+            .unwrap_or(current.gamertag.as_str()),
+        2 => current.modern_gamertag_suffix.as_deref().unwrap_or(""),
+        3 => current
+            .unique_modern_gamertag
+            .as_deref()
+            .unwrap_or(current.gamertag.as_str()),
         _ => return E_INVALIDARG,
     };
     let required = value.len() + 1;

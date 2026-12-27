@@ -21,6 +21,7 @@ use std::{
     sync::OnceLock,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::RwLock;
 
 pub(crate) use abi::CLSID_XGAMESAVE_IMPL;
@@ -192,6 +193,78 @@ fn open_credentials(key: &[u8], sealed: &mut [u8], aad: &[u8]) -> Option<(String
     serde_json::from_slice(data).ok()
 }
 
+// Sealed vault record the launcher sends with the session when this process
+// cannot read the launcher's OS keyring (Wine). It is opened with the same
+// storage-bound AAD as the keyring record; plaintext never crosses the
+// channel and nothing is written to disk or the registry.
+#[derive(Clone, PartialEq, Eq)]
+struct HandoffMaterial {
+    key: Vec<u8>,
+    sealed: Vec<u8>,
+}
+
+impl Drop for HandoffMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+        self.sealed.zeroize();
+    }
+}
+
+static HANDOFF: OnceLock<RwLock<Option<HandoffMaterial>>> = OnceLock::new();
+static HANDOFF_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const HANDOFF_KEY_FIELD: &str = "cloud_saves_key_b64";
+const HANDOFF_RECORD_FIELD: &str = "cloud_saves_record_b64";
+const HANDOFF_SEALED_LIMIT: usize = 4096;
+
+fn handoff_cell() -> &'static RwLock<Option<HandoffMaterial>> {
+    HANDOFF.get_or_init(|| RwLock::new(None))
+}
+
+/// Parses the sealed storage record the launcher attached to the session
+/// document. `Ok(None)` means the launcher attached nothing.
+fn parse_handoff(payload: &[u8]) -> Result<Option<HandoffMaterial>, &'static str> {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return Ok(None);
+    };
+    let field = |name: &str| {
+        document
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let (Some(key), Some(sealed)) = (field(HANDOFF_KEY_FIELD), field(HANDOFF_RECORD_FIELD)) else {
+        return Ok(None);
+    };
+    let decode = |value: &str| STANDARD.decode(value).map_err(|_| "格式无效");
+    let material = HandoffMaterial {
+        key: decode(key)?,
+        sealed: decode(sealed)?,
+    };
+    if material.key.len() != 32
+        || !(28..=HANDOFF_SEALED_LIMIT).contains(&material.sealed.len())
+    {
+        return Err("长度无效");
+    }
+    Ok(Some(material))
+}
+
+/// Keeps the sealed storage record from the verified session document. A
+/// malformed record leaves the keyring path alone.
+pub(crate) fn receive_handoff(payload: &[u8]) {
+    match parse_handoff(payload) {
+        Ok(Some(material)) => {
+            *handoff_cell().write() = Some(material);
+            log("已从启动器安全通道接收密封的存储凭据");
+        }
+        Ok(None) => {}
+        Err(reason) => crate::bootstrap::xuser_bridge::bridge_warn(&format!(
+            "启动器提供的存储凭据{reason}；回退到系统凭据库"
+        )),
+    }
+}
+
 fn connected_config() -> Result<CloudConfig, store::StoreError> {
     let mut config = snapshot();
     let dav = config.webdav.is_configured();
@@ -211,11 +284,23 @@ fn connected_config() -> Result<CloudConfig, store::StoreError> {
         serde_json::to_vec(&("s3", &config.credential, &target.endpoint, &target.bucket,
             &target.region, &target.prefix, target.path_style))
     }.map_err(|_| failed())?;
-    let read = |service| keyring::Entry::new(service, &config.credential)
-        .and_then(|entry| entry.get_secret()).map(zeroize::Zeroizing::new).map_err(|_| failed());
-    let key = read("com.bmcbl.app.cloud-saves.key")?;
-    let mut sealed = read("com.bmcbl.app.cloud-saves")?;
+    let (key, mut sealed, handed_off): (zeroize::Zeroizing<Vec<u8>>, zeroize::Zeroizing<Vec<u8>>, bool) =
+        match handoff_cell().read().clone() {
+        Some(mut material) => (
+            zeroize::Zeroizing::new(std::mem::take(&mut material.key)),
+            zeroize::Zeroizing::new(std::mem::take(&mut material.sealed)),
+            true,
+        ),
+        None => {
+            let read = |service| keyring::Entry::new(service, &config.credential)
+                .and_then(|entry| entry.get_secret()).map(zeroize::Zeroizing::new).map_err(|_| failed());
+            (read("com.bmcbl.app.cloud-saves.key")?, read("com.bmcbl.app.cloud-saves")?, false)
+        }
+    };
     let (user, password) = open_credentials(&key, &mut sealed, &aad).ok_or_else(failed)?;
+    if handed_off && !HANDOFF_OPENED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        log("已用启动器提供的密封凭据解封存储授权");
+    }
     if dav {
         config.webdav.username = user;
         config.webdav.password = password;
@@ -336,6 +421,53 @@ pub(crate) fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_material_opens_only_with_its_storage_binding() {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
+        let credential = format!("{}-{}", "0".repeat(36), "1".repeat(64));
+        let endpoint = "https://dav.example.invalid/";
+        let aad = serde_json::to_vec(&("webdav", &credential, endpoint, "bloader")).unwrap();
+        let key = [7u8; 32];
+        let nonce = [9u8; 12];
+        let mut data = serde_json::to_vec(&("sample", "test-only")).unwrap();
+        LessSafeKey::new(UnboundKey::new(&ring::aead::AES_256_GCM, &key).unwrap())
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&aad), &mut data)
+            .unwrap();
+        // Same wire format as the launcher vault: nonce, then ciphertext and tag.
+        let sealed = [nonce.as_slice(), data.as_slice()].concat();
+        let mut document = serde_json::json!({ "xbl_xuid": "123" });
+        document["cloud_saves_key_b64"] = STANDARD.encode(key).into();
+        document["cloud_saves_record_b64"] = STANDARD.encode(&sealed).into();
+        assert!(parse_handoff(br#"{"xbl_xuid":"123"}"#).unwrap().is_none());
+        let mut malformed = document.clone();
+        malformed["cloud_saves_key_b64"] = "AAAA".into();
+        assert!(matches!(
+            parse_handoff(&serde_json::to_vec(&malformed).unwrap()),
+            Err("长度无效")
+        ));
+        let material = parse_handoff(&serde_json::to_vec(&document).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(material.key, key);
+        *handoff_cell().write() = Some(material);
+
+        let previous = {
+            let mut cell = config_cell().write();
+            let previous = cell.clone();
+            cell.webdav.endpoint = endpoint.into();
+            cell.credential = credential.clone();
+            previous
+        };
+        let config = connected_config().unwrap();
+        assert_eq!(config.webdav.username, "sample");
+        assert_eq!(config.webdav.password, "test-only");
+        // The same record cannot open for another storage endpoint.
+        config_cell().write().webdav.endpoint = "https://other.example.invalid/".into();
+        assert!(connected_config().is_err());
+        *config_cell().write() = previous;
+        *handoff_cell().write() = None;
+    }
 
     #[test]
     fn isolated_saves_require_an_identified_player() {

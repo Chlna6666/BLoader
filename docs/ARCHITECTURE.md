@@ -10,11 +10,14 @@ Mod 加载功能。启动器与游戏运行时分开维护，不需要把启动�
 | --- | --- |
 | `src/lib.rs`、`src/bootstrap/` | 进程附着、启动阶段调度、原入口放行、就绪状态与启动计时 |
 | `src/loader/` | 原生 Mod 清单、依赖排序、加载、验证、重复装载保护与诊断 |
-| `src/bootstrap/xuser_bridge/` | 新版 Win32 GDK 的受支持托管账号会话及用户生命周期；见 [Windows 多账号](xuser-auth-architecture.md) |
+| `src/bootstrap/xuser_bridge/` | 新版 Win32 GDK 的受支持托管账号会话及用户生命周期；Linux UMU 通过匿名 stderr 引导帧 + 本机抽象 Unix 套接字接收同一会话并转发给 Rust `xgameruntime.dll`；见 [Windows 多账号](xuser-auth-architecture.md) |
 | `src/bootstrap/cloud_saves/` | 可选的自定义游戏存档 provider、存储后端及配额；见 [云存档实现](CLOUD_SAVES.md) |
 | `src/config.rs` | 配置读取、默认值及运行时配置更新 |
 | `src/platform/` | Windows 平台辅助、日志、控制台、诊断和文件 I/O 策略 |
-| `src/game/`、`src/cosmetics/` | 游戏兼容性、文件重定向及披风等独立内置功能 |
+| `src/network/` | 加载器统一网络库：WinHTTP 钩子、请求表、规则匹配、有界解压与响应改写/回放；对内提供 `Feature` 注册接口，fixes 与 cosmetics 都通过它修改请求/响应 |
+| `src/fixes/` | 加载器内置修复（复用 `src/network/`，例如 Persona 已下架部件自动修复） |
+| `src/game/` | 游戏兼容性、文件重定向与 P2P 网络钩子 |
+| `src/cosmetics/` | 内置披风模块：本地披风注册、虚拟 Persona 资源与披风 JSON 覆盖；以 `network::Feature` 形式注册规则，不自行安装网络钩子 |
 | `src/virtual_mods/` | BMCBL 管理的原生插件扩展与其生命周期 |
 
 实际目录和构建版本以本仓库源码及 `Cargo.toml` 为准。

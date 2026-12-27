@@ -10,7 +10,11 @@
 - 向更衣室披风页（`DressingRoom_Capes`）追加本地披风分区，不删除、不改写任何官方行；
 - 为本地商品合成 PlayFab `Catalog/GetPublishedItem` 响应（仅本地已注册 UUID）；
 - 从内存下发虚拟 persona ZIP 与缩略图（`https://cosmetics.invalid`，不出网）；
-- 纯 PNG 披风自动合成 persona 包；原生 `persona.zip` 原样直通。
+- 纯 PNG 披风自动合成 persona 包；原生 `persona.zip` 原样直通；
+- 自动修复“已下架部件”造成的整条外观无法解析：观察游戏对单个 Persona 部件的
+  `Catalog/Search` 空结果并持久化（`cache/persona-unresolvable.json`，30 天重试），
+  在 `appearance/retrieve` 响应里从本地视图剥离这些 `/f` 部件，让其余部件正常
+  解析；不写账号数据，下一次更衣室保存会同步修正后的档案。
 
 明确不做：TLS 拦截、皮肤/装备引擎钩子、权益签名伪造、inventory/receipt 改写、
 第三方目录服务（Bedrock-Cosmos CDN 白名单已删除）。
@@ -18,36 +22,43 @@
 ## 2. 模块结构
 
 ```text
-src/cosmetics/
-├── mod.rs            装配入口 install/update_config/should_suppress_native_mod、默认规则
-├── winhttp.rs        11 个 WinHTTP 导出钩子、请求表、异步捕获、合成响应（minhook crate）
-├── response.rs       规则解析与 JSON 覆盖引擎（5 种 mode）
-├── cape_sections.rs  更衣室分区克隆注入（GridList 模板复用）
-├── local_capes.rs    披风包扫描/校验/注册表/persona 纹理规范化/缩略图
-├── persona_pack.rs   persona 包字节生成（ppack0、AES-256-CFB8、contents.json）
-├── persona.rs        虚拟资源路由与本地 URL 校验
-├── codec.rs          gzip/deflate/brotli 有界解码
-├── cape_roots.rs     读取 BMCBL 实例 Shared/capes 的物理路径（不依赖重定向 Hook）
-├── debug.rs          脱敏 JSON 形状摘要（永不输出值）
-└── diagnostics.rs    端点归一化标签（allowlist，防泄露）
+src/network/           加载器统一网络库（所有内置规则共用）
+├── mod.rs             Feature 注册接口与 install（合并规则表、prepare、装钩子）
+├── winhttp.rs         11 个 WinHTTP 导出钩子、请求表、异步捕获、响应改写/回放
+├── rules.rs           Rule/Mode/Config 规则模型与 host/path/method 匹配
+├── codec.rs           gzip/deflate/brotli 有界解码
+├── debug.rs           脱敏 JSON 形状摘要（永不输出值）
+└── diagnostics.rs     端点归一化标签（allowlist，防泄露）
+
+src/fixes/             加载器修复模块
+└── persona_repair.rs  已下架 Persona 部件探测与外观响应本地修复（注册 network::Feature）
+
+src/cosmetics/         披风功能模块（以 network::Feature 接入）
+├── mod.rs             功能装配与默认规则、update_config、should_suppress_native_mod
+├── overlay.rs         JSON 覆盖引擎（披风追加、导航瓦片、本地目录合成）
+├── cape_sections.rs   更衣室分区克隆注入（GridList 模板复用）
+├── local_capes.rs     披风包扫描/校验/注册表/persona 纹理规范化/缩略图
+├── persona_pack.rs    persona 包字节生成（ppack0、AES-256-CFB8、contents.json）
+├── persona.rs         虚拟资源路由与本地 URL 校验
+└── cape_roots.rs      读取 BMCBL 实例 Shared/capes 的物理路径（不依赖重定向 Hook）
 ```
 
 装配点：`lib.rs bootstrap()` 中 `file_redirection::install` → `network_hook::install` →
-`cosmetics::install`，全部发生在 Minecraft `main`（OEP）之前，覆盖启动期 marketplace 请求。
-前两者是游戏实例文件和普通网络功能；披风模块自身只安装 WinHTTP Hook，
-不会添加、修改、借用文件重定向规则来拦截披风请求。
+`network::install`（features = `fixes::network_feature()`、`cosmetics::feature()`），全部发生在
+Minecraft `main`（OEP）之前，覆盖启动期 marketplace 请求。WinHTTP 钩子只由 `src/network/`
+安装，披风与修复模块只贡献规则与改写处理器，不直接接触 WinHTTP。
 本地披风注册表在启用 WinHTTP Hook 前同步读取并缓存，HTTP 响应读取不会触发 PNG/ZIP 扫描。
 
-## 3. WinHTTP 钩子层
+## 3. WinHTTP 钩子层（`src/network/winhttp.rs`）
 
 Hook 对象：`winhttp.dll` 的 `Open / Connect / OpenRequest / SendRequest / WriteData /
 ReceiveResponse / ReadData / QueryDataAvailable / QueryHeaders / CloseHandle /
 SetStatusCallback`，经 `minhook` crate 逐导出 create 后一次性 enable。
 
-拦截判定（`should_intercept`）：`config.json enable_cosmetics`（热重载原子位）∧
-`cosmetics.json enabled` ∧（host 为 `cosmetics.invalid` ∨ 命中规则）。未命中请求的
-回调与标志位保持游戏原样；状态回调桥只安装在命中的单个 request handle 上，
-并始终先转发游戏原回调。
+拦截判定（`should_intercept`，由 `src/network/` 执行）：网络库已启用 ∧ 规则表 enabled ∧
+（命中任一启用功能（fixes/cosmetics）的规则，或其虚拟 host；披风功能还受
+`config.json enable_cosmetics` 热重载开关控制）。未命中请求的回调与标志位保持游戏原样；
+状态回调桥只安装在命中的单个 request handle 上，并始终先转发游戏原回调。
 
 三种响应路径：
 
@@ -83,6 +94,7 @@ SetStatusCallback`，经 `minhook` crate 逐导出 create 后一次性 enable。
       // "file"           append/replace 的外部 JSON（相对 cosmetics_dir）
       // "catalog_directory" GetPublishedItem 的 <uuid>.json 目录
       // "official_preview_ids" 本地 UI 所有权投影 allowlist（显式 opt-in）
+      // "capture_bytes"  本规则响应捕获上限（缺省 max_capture_bytes）
     },
     { "name": "catalog_custom_item_metadata", "mode": "catalog_item",
       "host": "20ca2.playfabapi.com", "path": "/Catalog/GetPublishedItem",
@@ -95,7 +107,17 @@ mode 一览：`append_array`（身份去重追加，披风页走分区注入并�
 `totalItems/maxOffers` 渲染上限）、`catalog_item`（按请求 ItemId 覆盖，校验
 `data.Item.Id` 一致与全部 URL 为本地虚拟资源）、`replace_json`（整页替换，仅限
 显式配置的页面，永不用于 inventory）、`persona_profile`（导航瓦片）、
-`inventory_probe`（只读）。任何 overlay 错误一律透传原始响应。
+`inventory_probe`（只读）、`appearance_repair`（`appearance/retrieve` 响应剥离
+已记录不可获取的 `/f` 部件）、`catalog_probe`（只读观察 Persona 单部件
+`Catalog/Search` 空结果并记忆）。任何 overlay 错误一律透传原始响应。
+
+内置规则共 5 条：披风模块 3 条（披风页、PersonaProfile 导航、本地商品元数据），
+以及 `src/fixes/persona_repair.rs` 提供的 2 条 Persona 自动修复规则
+（`persona_piece_probe` → `20ca2.playfabapi.com/Catalog/Search`，
+`persona_appearance_repair` → `*.franchise.minecraft-services.net/api/v1.0/appearance/retrieve`）。
+host 支持精确匹配或以 `*.` 开头的域名后缀匹配；规则 path 不含 `?` 且启用
+`ignore_query: true`（或 host 为 `store.mktpl.minecraft-services.net`）时按请求路径的
+`?` 前部分匹配。
 
 文件路径守卫：仅相对路径、仅 Normal 组件，拒绝绝对/穿越路径。
 
@@ -326,7 +348,8 @@ StoreRow 或二级页面；所有条目可直接选中、查看原有作者/品�
 ### 社区披风 CDN（默认开启）
 
 BLoader `config.json` 新增 `"enable_community_capes": true`（默认值）；用户可设为
-`false`，不影响本地披风和官方披风。`enable_cosmetics=false` 仍是总开关。
+`false`，不影响本地披风和官方披风。`enable_cosmetics=false` 只关闭披风功能，
+加载器网络库与其他内置修复（如 Persona 自动修复）保持工作。
 运行时通过配置热重载关闭时，社区条目会停止被注入，新社区资源请求不再被应答；
 重新打开更衣室页面即可查看新分组。开启后才执行网络同步。
 
@@ -361,14 +384,14 @@ BLoader `config.json` 新增 `"enable_community_capes": true`（默认值）；�
   因此默认 `canonical` 降采样；`original` 仅供实验，玩家背面大概率不可见。
 - `game_accepted=UNVERIFIED`：HTTP 层 `client_read_complete` 只证明游戏完整读取
   合成响应，不证明装备成功；装备判定只能目测。
-- 匹配依赖精确 host+path（store 域允许 query）；游戏改路由需同步 `cosmetics.json`。
+- 匹配依赖精确 host+path（store 域默认允许 query；需要时规则可设 `ignore_query: true`）；游戏改路由需同步规则表。
 - 旧版本游戏（legacy UWP 只读模式）文件写入受限时扫描/日志按既有策略降级。
 
 ## 11. 日志
 
 默认安静（info 级共约 3 行）：`WinHTTP hooks installed before OEP`、
 `cape scan discovered=N loaded=M failed=K items=P`；失败包逐条
-`WARN cape pack rejected: ...`；`enable_cosmetics=false` 时输出 SAFE_MODE 一行。
+`WARN cape pack rejected: ...`。
 其余全部为 debug 级遥测（横幅、CAPE_ROOT、逐包注册、规则清单、request #N 系列）：
 `log_level=debug/trace` 或 `cosmetics.json debug.verbose=true` 时可见。
 `[DEBUG]` 形状摘要永不包含 token/receipt/XUID/原始 JSON。

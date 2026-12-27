@@ -13,9 +13,9 @@ BMCBL 与 BLoader 协作，使 Windows 系统 Xbox 账号和多个 BMCBL 托管�
 | 运行中的托管游戏 | 支持通过新版 BMCBL 重新验证和更新兼容单实例的托管会话；切换前先保存并离开当前世界 |
 | Windows 系统账号 | 保留微软官方登录；在系统与托管登录提供方间切换时请重启游戏 |
 | UWP / AppContainer | 不支持 BLoader 的托管登录会话 |
-| Linux / Proton | 不使用 Windows BLoader 托管会话路径，由 BMCBL 的 Linux 适配负责 |
+| Linux / Proton（UMU） | BMCBL 复用托管多账号会话数据，先在匿名 stderr 管道预填一次性引导帧（本机抽象 Unix 套接字名 + 随机密钥），BLoader 在 Wine 进程内通过 `/proc/self/fd/2` 只读打开管道读取引导帧，再经校验同用户与一次性密钥的抽象 Unix 套接字接收完整会话帧并持续排空 stderr；验证后在进程内转发给 Rust `xgameruntime.dll`，不写入 Wine 注册表、环境变量、命令行或临时文件。该路径提供 XUser、Token 签名（含成就 XSTS）、XGame/XSystem/XNetworking/XThreading 等接口，保留完整登录状态与 Xbox 在线能力；其他 ProtonGDK 来源暂未启用 |
 
-当前实现已合入 BLoader 0.2.129 对应主分支。该结论不意味着所有 Win32 GDK 版本均已逐一完成
+当前实现已合入 BLoader 0.2.130 对应主分支。该结论不意味着所有 Win32 GDK 版本均已逐一完成
 实机回归，也不承诺 Realms、商城、联机等所有服务在所有账号和版本上可用。
 
 ## 职责分层
@@ -25,6 +25,7 @@ BMCBL 与 BLoader 协作，使 Windows 系统 Xbox 账号和多个 BMCBL 托管�
 - **BLoader 运行时会话层**（`src/bootstrap/xuser_bridge/`）：仅在当前兼容启动实例具有
   有效会话时启用。维护当前用户和游戏运行时状态、会话生命周期、异步结果的归属与错误反馈。
   不负责保存账号列表，也不接受第三方 Mod 提供的登录材料。
+- **Linux 传输层**：BMCBL 复用 Windows 托管账号生成的同一份预认证载荷，先在匿名 stderr 管道预填一次性引导帧（本机抽象 Unix 套接字名 + 随机密钥）；BLoader 在 Wine 进程内通过 `/proc/self/fd/2` 只读打开管道读取引导帧，再经 SO_PEERCRED 与一次性密钥校验的抽象 Unix 套接字接收完整会话帧（校验帧格式、时间窗口、大小和 SHA-256 摘要），持续排空 stderr 以保留兼容层输出，并将载荷转发给进程内 Rust `xgameruntime.dll`。会话文档可附带仅启动器使用的字段（密封的自定义云存档凭据）：runtime 忽略它们，BLoader 在转交前读取并优先使用。旧版注册表/临时文件中的明文令牌会在启动时清理，新启动不再写入。
 - **用户生命周期层**（`xuser_lifecycle.rs`）：协调用户变更和待完成的异步操作，
   管理回调、旧用户退出与新用户状态发布。头像、用户信息和在线请求依赖实际已认证账号；
   不能把一个账号的结果当成另一个账号的结果。

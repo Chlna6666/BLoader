@@ -15,7 +15,9 @@ use crate::platform::logging;
 mod bootstrap;
 mod config;
 mod cosmetics;
+mod fixes;
 mod game;
+mod network;
 mod loader;
 mod platform;
 mod virtual_mods;
@@ -411,9 +413,18 @@ unsafe fn bootstrap(
         );
     }
     crate::game::network_hook::install(&config);
-    // 内置披风（Cosmetics 移植）：OEP 前安装 WinHTTP 钩子，
-    // 覆盖启动期 marketplace 请求；内部按 enable_cosmetics 门控。
-    crate::cosmetics::install(&config, &game_dir);
+    // 加载器网络库：统一安装 WinHTTP 钩子并承载所有内置规则的请求/响应修改
+    // （fixes 的外观自动修复、cosmetics 的本地披风/目录规则）。
+    let features: Vec<std::sync::Arc<dyn crate::network::Feature>> = vec![
+        crate::fixes::network_feature(),
+        crate::cosmetics::feature(&config, &game_dir),
+    ];
+    if let Err(error) = crate::network::install(&game_dir.join("BLoader"), features) {
+        logging::scoped_error_message(
+            "network",
+            &format!("network init failed; game remains unmodified: {error}"),
+        );
+    }
     schedule_startup_maintenance(startup_logs, config.enable_cosmetics && config.enable_community_capes);
 
     if config.disable_mod_loading {

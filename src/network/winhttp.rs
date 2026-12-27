@@ -1,13 +1,12 @@
-//! Native WinHTTP responses: bounded sync buffering, async callback capture,
-//! and opt-in virtual local Persona ZIP resources. No TLS interception.
-//! BLoader 移植版：日志走 BLoader logging（scope=cosmetics），钩子经 `minhook`
-//! crate 安装，运行时装配由 `super::mod` 在 bootstrap 阶段完成。
-use super::response::{Config, Mode};
-use super::{codec, community_capes, debug, diagnostics, local_capes, persona};
+//! Native WinHTTP interception engine: request table, bounded sync buffering,
+//! async callback capture, response rewrite/replay and virtual in-memory
+//! hosts. Shared by all loader network features; no TLS interception.
+use super::rules::{Config, Mode, Rule};
+use super::{codec, debug, diagnostics, Feature};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -96,9 +95,46 @@ macro_rules! original {
 
 struct Runtime {
     cfg: Config,
+    /// Loader data directory passed to file-backed feature overlays.
     root: PathBuf,
-    cape_roots: Vec<PathBuf>,
-    locale: String,
+    features: Vec<Arc<dyn Feature>>,
+}
+impl Runtime {
+    fn feature_for(&self, rule: &Rule) -> Option<&Arc<dyn Feature>> {
+        rule.owner
+            .checked_sub(1)
+            .and_then(|index| self.features.get(index))
+    }
+    fn rule_enabled(&self, rule: &Rule) -> bool {
+        rule.enabled && self.feature_for(rule).is_none_or(|feature| feature.enabled())
+    }
+    fn observe_rule(&self, host: &str, path: &str, method: &str) -> Option<Rule> {
+        self.cfg.observe_rule(host, path, method)
+    }
+    fn match_rule(&self, host: &str, path: &str, method: &str) -> Option<Rule> {
+        self.cfg
+            .observe_rule(host, path, method)
+            .filter(|rule| self.rule_enabled(rule))
+    }
+    fn feature_virtual_host(&self, host: &str) -> Option<usize> {
+        self.features.iter().position(|feature| {
+            feature.enabled()
+                && feature
+                    .virtual_host()
+                    .is_some_and(|virtual_host| virtual_host.eq_ignore_ascii_case(host))
+        })
+    }
+    fn catalog_lookup(&self, item_id: &str) -> Option<Vec<u8>> {
+        self.features.iter().find_map(|feature| {
+            feature
+                .enabled()
+                .then(|| feature.catalog_lookup(item_id))
+                .flatten()
+        })
+    }
+    fn feature_count<F: Fn(&dyn Feature) -> usize>(&self, rule: &Rule, f: F) -> usize {
+        self.feature_for(rule).map_or(0, |feature| f(feature.as_ref()))
+    }
 }
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -109,7 +145,7 @@ thread_local! {
     static GAME_CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(super) fn inside_game_callback() -> bool {
+pub fn inside_game_callback() -> bool {
     GAME_CALLBACK_DEPTH.with(|depth| depth.get() != 0)
 }
 
@@ -133,13 +169,13 @@ static MASTER_ENABLED: AtomicBool = AtomicBool::new(false);
 /// （log_level=debug/trace 才可见）；info 级只保留启动状态与扫描摘要，
 /// 失败包单独以 warn 输出。作者自用，无需独立 DLL 时代的开源研究式遥测。
 fn logger(message: &str) {
-    logging::scoped_debug_message("cosmetics", message);
+    logging::scoped_debug_message("network", message);
 }
 fn info_log(message: &str) {
-    logging::scoped_info_message("cosmetics", message);
+    logging::scoped_info_message("network", message);
 }
 fn warn_log(message: &str) {
-    logging::scoped_warn_message("cosmetics", message);
+    logging::scoped_warn_message("network", message);
 }
 fn debug_log(message: &str) {
     if RUNTIME.get().is_some_and(|r| r.cfg.debug.verbose) {
@@ -152,7 +188,7 @@ fn debug_json(request_id: u64, stage: &str, bytes: &[u8]) {
         .is_some_and(|r| r.cfg.debug.verbose && r.cfg.debug.response_shape)
     {
         logging::scoped_debug_message(
-            "cosmetics",
+            "network",
             &format!(
                 "[DEBUG] request #{request_id}: {stage} {}",
                 debug::json_summary(bytes)
@@ -253,113 +289,40 @@ fn read_wide(p: *const u16) -> String {
 fn state_key(handle: H) -> usize {
     handle as usize
 }
-fn should_intercept(cfg: &Config, host: &str, path: &str, method: &str) -> bool {
+fn should_intercept(rt: &Runtime, host: &str, path: &str, method: &str) -> bool {
     MASTER_ENABLED.load(Ordering::Acquire)
-        && cfg.enabled
-        && (host.eq_ignore_ascii_case(persona::LOCAL_HOST)
-            || cfg.match_rule(host, path, method).is_some())
+        && rt.cfg.enabled
+        && (rt.feature_virtual_host(host).is_some() || rt.match_rule(host, path, method).is_some())
 }
 
-/// BLoader 移植：由 `super::install` 在装钩子之前装配运行时
-/// （HTTP 规则、内部数据目录与游戏披风扫描根）。
-pub fn set_runtime(
-    cfg: Config,
-    root: PathBuf,
-    cape_roots: Vec<PathBuf>,
-    locale: String,
-) -> Result<(), String> {
-    RUNTIME
-        .set(Runtime {
-            cfg,
-            root,
-            cape_roots,
-            locale,
-        })
-        .map_err(|_| "cosmetics runtime already initialized".to_string())
-}
-
-/// config.json 总开关热重载：关闭后立即停止拦截；重新开启需重启游戏。
-pub fn set_master_enabled(enabled: bool) {
-    let previous = MASTER_ENABLED.swap(enabled, Ordering::SeqCst);
-    if previous != enabled {
-        logger(&format!(
-            "master_enabled={enabled} (config.json enable_cosmetics)"
-        ));
-    }
-}
-
-/// 同步准备本地披风注册表；在任何 WinHTTP Hook 启用前调用一次。
-/// 默认日志只保留一行结果摘要（info）与失败包警告（warn）；
-/// 横幅、逐包注册、规则清单等明细全部为 debug 级遥测。
-pub fn prepare_local_resources() {
-    let Some(runtime) = RUNTIME.get() else { return };
-    let roots = runtime.cape_roots.clone();
-    let registry = local_capes::initialize(&roots, &runtime.locale);
-    logger("============================================================");
-    logger(&format!(
-        "BLoader {} built-in cosmetics | origin=Chlna6666/Cosmetics | license=GPL-3.0-only",
-        crate::platform::build_info::VERSION
-    ));
-    logger("Source: https://github.com/Chlna6666/Cosmetics");
-    logger(
-        "Scope: local cape catalog, virtual thumbnails and Persona download; no Minecraft skin/equip hook",
-    );
-    logger("logs=bloader latest.log scope=cosmetics persona_atlas=64x32");
-    logger(&format!(
-        "local_capes ZIP_SCAN complete discovered={} validated={} rejected={} skipped={} roots={} registered_items={} registered_assets={} native_persona={} generated_persona={} in_game_loaded=UNVERIFIED",
-        registry.discovered_packs,
-        registry.accepted,
-        registry.rejected,
-        registry
-            .discovered_packs
-            .saturating_sub(registry.accepted + registry.rejected),
-        registry.discovered_roots,
-        local_capes::count(),
-        registry.asset_count(),
-        registry.native_payloads,
-        registry.generated_persona_payloads
-    ));
-    for diagnostic in &registry.diagnostics {
-        // 失败包是用户需要看到的唯一逐包信息（带原因）；其余明细走 debug。
-        if let Some(reason) = diagnostic.strip_prefix("CAPE_REJECTED ") {
-            warn_log(&format!("cape pack rejected: {reason}"));
-        } else {
-            logger(&format!("local_capes: {diagnostic}"));
+/// Builds the shared rule table, prepares all features and installs hooks.
+pub(super) fn install_engine(root: PathBuf, features: Vec<Arc<dyn Feature>>) -> Result<(), String> {
+    let mut rules = Vec::new();
+    for (index, feature) in features.iter().enumerate() {
+        for mut rule in feature.rules() {
+            rule.owner = index + 1;
+            rules.push(rule);
         }
     }
-    info_log(&format!(
-        "cape scan discovered={} loaded={} failed={} items={} candidate_roots={} existing_cape_roots={}",
-        registry.discovered_packs,
-        registry.accepted,
-        registry.rejected,
-        local_capes::count(),
-        roots.len(),
-        registry.discovered_roots
-    ));
-    if registry.discovered_packs == 0 {
-        info_log(
-            "no local cape packs found in the instance's com.mojang/capes roots; the wardrobe cannot display imported capes until resources are discovered",
-        );
+    let cfg = Config {
+        enabled: true,
+        max_capture_bytes: 4 * 1024 * 1024,
+        debug: default_debug_config(),
+        rules,
+    };
+    let runtime = Runtime {
+        cfg,
+        root,
+        features,
+    };
+    for feature in &runtime.features {
+        feature.prepare();
     }
-    for (_index, item) in local_capes::items().iter().enumerate() {
-        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-        let name = item.get("title").and_then(|v| v.as_str()).unwrap_or("?");
-        let author = item
-            .get("creatorName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let pack_id = item
-            .pointer("/packIdentity/0/uuid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let pack_version = item
-            .pointer("/packIdentity/0/version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        logger(&format!(
-            "local_capes ITEM_REGISTERED name={name} author={author} item_uuid={id} pack_uuid={pack_id} pack_version={pack_version} game_loaded=UNVERIFIED"
-        ));
-    }
+    RUNTIME
+        .set(runtime)
+        .map_err(|_| "network runtime already initialized".to_string())?;
+    MASTER_ENABLED.store(true, Ordering::SeqCst);
+    let runtime = RUNTIME.get().ok_or("network runtime unavailable")?;
     logger(&format!(
         "session_start build_version={} module=WinHTTP built_into=BLoader fail_open=true",
         crate::platform::build_info::VERSION
@@ -369,29 +332,47 @@ pub fn prepare_local_resources() {
         runtime.cfg.rules.len(),
         runtime.cfg.rules.iter().filter(|r| r.enabled).count()
     ));
-    for rule in &runtime.cfg.rules {
+    for (index, feature) in runtime.features.iter().enumerate() {
         logger(&format!(
-            "rule={} enabled={} method={} mode={:?} local_only={}",
-            rule.name, rule.enabled, rule.method, rule.mode, rule.local_only
+            "feature={} scope={} enabled={} rules={}",
+            index + 1,
+            feature.scope(),
+            feature.enabled(),
+            runtime.cfg.rules.iter().filter(|r| r.owner == index + 1).count()
         ));
     }
-    if !runtime.cfg.enabled {
-        info_log(
-            "SAFE_MODE: cosmetics.json enabled=false; WinHTTP hooks NOT installed; all requests remain native",
-        );
-        return;
-    }
-    logger("official_cape_preview: client-only UI projection, not authenticated entitlements");
-    logger(
-        "No third-party catalog or entitlement service is contacted; original account receipts remain untouched",
-    );
-    logger(&format!(
-        "debug verbose={} response_shape={}; raw response bodies and credentials are never written",
-        runtime.cfg.debug.verbose, runtime.cfg.debug.response_shape
-    ));
+    unsafe { install_hooks() }
 }
 
-pub unsafe fn install() -> Result<(), String> {
+fn default_debug_config() -> super::rules::DebugConfig {
+    super::rules::DebugConfig::default()
+}
+
+fn rewrite_response(
+    rt: &Runtime,
+    rule: &Rule,
+    request: &[u8],
+    source: &[u8],
+    encoding: codec::Encoding,
+    limit: usize,
+) -> Result<Option<codec::Modified>, String> {
+    let decoded = codec::decode(source, encoding, limit)?;
+    let Some(feature) = rt.feature_for(rule).filter(|feature| feature.enabled()) else {
+        return Ok(None);
+    };
+    let Some(body) = feature.rewrite_rule(&rt.root, rule, request, &decoded)? else {
+        return Ok(None);
+    };
+    if body.len() > limit {
+        return Err("local overlay exceeds capture limit".into());
+    }
+    Ok(Some(codec::Modified {
+        body,
+        strip_encoding: encoding != codec::Encoding::Identity,
+    }))
+}
+
+unsafe fn install_hooks() -> Result<(), String> {
     let dll_name: Vec<u16> = "winhttp.dll".encode_utf16().chain(Some(0)).collect();
     let module = LoadLibraryW(dll_name.as_ptr());
     if module.is_null() {
@@ -508,7 +489,7 @@ unsafe extern "system" fn on_open_request(
         let path = read_wide(path);
         let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let diagnostic_route = RUNTIME.get().and_then(|rt| {
-            rt.cfg.observe_rule(&host, &path, &method).map(|rule| {
+            rt.observe_rule(&host, &path, &method).map(|rule| {
                 format!(
                     "{} ({})",
                     rule.name,
@@ -527,7 +508,7 @@ unsafe extern "system" fn on_open_request(
         // Disabled rules must not alter WinHTTP callbacks or response behavior.
         let intercept_enabled = RUNTIME
             .get()
-            .is_some_and(|rt| should_intercept(&rt.cfg, &host, &path, &method));
+            .is_some_and(|rt| should_intercept(rt, &host, &path, &method));
         let parent_callback = if intercept_enabled && async_session {
             state.callbacks.get(&state_key(connection)).copied()
         } else {
@@ -582,7 +563,10 @@ unsafe extern "system" fn on_open_request(
                 ));
             }
         }
-        if host_for_diagnostics.eq_ignore_ascii_case(persona::LOCAL_HOST) {
+        if RUNTIME
+            .get()
+            .is_some_and(|rt| rt.feature_virtual_host(&host_for_diagnostics).is_some())
+        {
             let asset_kind = if path_for_diagnostics.starts_with("/personabinary/") {
                 "persona_zip"
             } else if path_for_diagnostics.starts_with("/thumbnails/") {
@@ -593,7 +577,7 @@ unsafe extern "system" fn on_open_request(
             logger(&format!(
                 "request #{id}: LOCAL_ASSET_REQUEST type={asset_kind} method={} async={async_session} uri=https://{}{}",
                 debug::redact_route_method(&method_for_diagnostics),
-                persona::LOCAL_HOST,
+                host_for_diagnostics,
                 path_for_diagnostics.split(['?', '#']).next().unwrap_or("")
             ));
         }
@@ -718,7 +702,7 @@ fn eligible_local_catalog(
     if overflow || declared_len == 0 || body.len() != declared_len {
         return None;
     }
-    let id = super::response::catalog_id(body).ok()?;
+    let id = super::rules::catalog_id(body).ok()?;
     let data = lookup(&id)?;
     if data.is_empty() || data.len() > max_bytes {
         return None;
@@ -742,7 +726,7 @@ unsafe fn catalog_fast_response(h: H) -> bool {
                 .as_ref()
                 .is_some_and(|rep| rep.replaced && rep.catalog);
         }
-        let Some(rule) = runtime.cfg.match_rule(&r.host, &r.path, &r.method) else {
+        let Some(rule) = runtime.match_rule(&r.host, &r.path, &r.method) else {
             return false;
         };
         if !matches!(rule.mode, Mode::CatalogItem | Mode::ReplaceJson) {
@@ -752,10 +736,10 @@ unsafe fn catalog_fast_response(h: H) -> bool {
         (r.id, rule, r.request_body.clone(), r.body_overflow)
     };
     let (id, rule, body, overflow) = found;
-    let is_local = super::response::catalog_id(&body).ok().is_some_and(|product| {
-        local_capes::catalog(&product).is_some() || community_capes::catalog(&product).is_some()
-    });
-    let structure = super::response::catalog_request_state(&body);
+    let is_local = super::rules::catalog_id(&body)
+        .ok()
+        .is_some_and(|product| RUNTIME.get().is_some_and(|rt| rt.catalog_lookup(&product).is_some()));
+    let structure = super::rules::catalog_request_state(&body);
     let shape = diagnostics::catalog_shape(&body);
     logger(&format!(
         "request #{id}: catalog lookup={} body_bytes={} body_state={structure} body_shape={shape} overflow={overflow}",
@@ -777,7 +761,13 @@ unsafe fn catalog_fast_response(h: H) -> bool {
         ));
         return false;
     }
-    match super::response::overlay(&runtime.root, &rule, &body, b"") {
+    let overlay_result = runtime
+        .feature_for(&rule)
+        .filter(|feature| feature.enabled())
+        .map_or(Ok(None), |feature| {
+            feature.rewrite_rule(&runtime.root, &rule, &body, b"")
+        });
+    match overlay_result {
         Ok(Some(bytes)) if bytes.len() <= runtime.cfg.max_capture_bytes => {
             // Do not lock tables recursively: a previous diagnostic tried to
             // reacquire this same non-reentrant Mutex, freezing the game.
@@ -931,28 +921,28 @@ unsafe extern "system" fn on_send(
     }
     let virtual_resource = {
         let state = tables().lock().unwrap_or_else(|e| e.into_inner());
-        state.requests.get(&state_key(h)).and_then(|r| {
-            if r.host.eq_ignore_ascii_case(persona::LOCAL_HOST) {
-                Some((r.path.clone(), r.method.clone(), r.async_session))
-            } else {
-                None
-            }
+        state.requests.get(&state_key(h)).and_then(|req| {
+            let rt = RUNTIME.get()?;
+            let index = rt.feature_virtual_host(&req.host)?;
+            Some((index, req.path.clone(), req.method.clone(), req.async_session))
         })
     };
-    if let Some((path, method, async_request)) = virtual_resource {
+    if let Some((feature_index, path, method, async_request)) = virtual_resource {
         let mut image = false;
         let (data, status) = if !virtual_asset_method_allowed(&method) {
             logger(&format!(
                 "local virtual asset refused unsupported method {method}"
             ));
             (Vec::new(), 405)
-        } else if let Some((bytes, kind)) = local_capes::asset(&path)
-            .map(|(bytes, kind)| (bytes.to_vec(), kind))
-            .or_else(|| community_capes::asset(&path))
+        } else if let Some((bytes, is_png)) = RUNTIME
+            .get()
+            .and_then(|rt| rt.features.get(feature_index))
+            .and_then(|feature| feature.asset(&path))
         {
-            image = kind == local_capes::AssetType::Png;
+            image = is_png;
             logger(&format!(
-                "cape virtual resource found kind={kind:?} bytes={} source=memory",
+                "virtual resource found kind={} bytes={} source=memory",
+                if is_png { "png" } else { "binary" },
                 bytes.len()
             ));
             (bytes, 200)
@@ -1002,10 +992,7 @@ unsafe extern "system" fn on_send(
     let candidate = {
         let state = tables().lock().unwrap_or_else(|e| e.into_inner());
         state.requests.get(&state_key(h)).and_then(|req| {
-            let rule = RUNTIME
-                .get()?
-                .cfg
-                .match_rule(&req.host, &req.path, &req.method)?;
+            let rule = RUNTIME.get()?.match_rule(&req.host, &req.path, &req.method)?;
             (rule.mode == Mode::CatalogItem).then(|| {
                 (
                     req.id,
@@ -1020,12 +1007,13 @@ unsafe extern "system" fn on_send(
         let max = RUNTIME
             .get()
             .map_or(4 * 1024 * 1024, |r| r.cfg.max_capture_bytes);
-        if let Some(bytes) =
-            eligible_local_catalog(&body, total_len as usize, overflow, max, |id| {
-                local_capes::catalog(id).map(ToOwned::to_owned)
-                    .or_else(|| community_capes::catalog(id))
-            })
-        {
+        if let Some(bytes) = eligible_local_catalog(
+            &body,
+            total_len as usize,
+            overflow,
+            max,
+            |id| RUNTIME.get().and_then(|rt| rt.catalog_lookup(id)),
+        ) {
             let byte_count = bytes.len();
             let stored = {
                 let mut state = tables().lock().unwrap_or_else(|e| e.into_inner());
@@ -1053,7 +1041,7 @@ unsafe extern "system" fn on_send(
                 }
             };
             if stored {
-                let known_id = super::response::catalog_id(&body)
+                let known_id = super::rules::catalog_id(&body)
                     .unwrap_or_else(|_| "unrecognized".to_string());
                 logger(&format!(
                     "request #{request_id}: LOCAL_CATALOG_SYNTHETIC item_uuid={known_id} status=200 bytes={byte_count} upstream_request=skipped async={async_request}"
@@ -1228,10 +1216,10 @@ unsafe fn begin_async_capture(h: H, context: usize) -> bool {
         if !req.async_session || !req.bridge_installed {
             return false;
         }
-        let Some(rule) = runtime.cfg.match_rule(&req.host, &req.path, &req.method) else {
+        let Some(rule) = runtime.match_rule(&req.host, &req.path, &req.method) else {
             return false;
         };
-        if !matches!(rule.mode, Mode::AppendArray | Mode::PersonaProfile | Mode::InventoryProbe) {
+        if !rule.mode.captures_response() {
             return false;
         }
         rule
@@ -1249,7 +1237,10 @@ unsafe fn begin_async_capture(h: H, context: usize) -> bool {
             return false;
         }
     };
-    let limit = runtime.cfg.max_capture_bytes.clamp(1024, 16 * 1024 * 1024);
+    let limit = rule
+        .capture_bytes
+        .unwrap_or(runtime.cfg.max_capture_bytes)
+        .clamp(1024, 16 * 1024 * 1024);
     if query_number(h, QUERY_CONTENT_LENGTH).is_some_and(|size| size as usize > limit) {
         logger(&format!("{}: response larger than capture limit; passthrough", rule.name));
         return false;
@@ -1477,7 +1468,7 @@ unsafe fn finish_async(h: H, completed: bool) -> Option<(u64, mpsc::Receiver<Asy
         )
     };
     let (id, host, path, method, body, context, original, encoding) = taken;
-    let rule = runtime.cfg.match_rule(&host, &path, &method);
+    let rule = runtime.match_rule(&host, &path, &method);
     debug_log(&format!(
         "request #{id}: RESPONSE_CAPTURED async=true complete={completed} bytes={} encoding={encoding:?} matched_rule={}",
         original.len(),
@@ -1511,8 +1502,8 @@ unsafe fn finish_async(h: H, completed: bool) -> Option<(u64, mpsc::Receiver<Asy
     };
     if completed {
         if let Some(rule) = rule {
-            match codec::rewrite(
-                &runtime.root,
+            match rewrite_response(
+                runtime,
                 &rule,
                 &body,
                 &replay.bytes,
@@ -1533,7 +1524,7 @@ unsafe fn finish_async(h: H, completed: bool) -> Option<(u64, mpsc::Receiver<Asy
                     if matches!(rule.mode, Mode::AppendArray | Mode::PersonaProfile) {
                         info_log(&format!(
                             "WARDROBE_RESPONSE_REPLACED route={} request={} local_cape_items={} bytes={replacement_len}",
-                            rule.name, id, local_capes::count()
+                            rule.name, id, runtime.feature_count(&rule, |f| f.local_item_count())
                         ));
                     }
                     debug_log(&format!(
@@ -1550,10 +1541,10 @@ unsafe fn finish_async(h: H, completed: bool) -> Option<(u64, mpsc::Receiver<Asy
                     debug_log(&format!(
                         "request #{id}: RESPONSE_UNCHANGED duplicate_or_empty"
                     ));
-                    if rule.name == "dressing_room_capes" && local_capes::count() != 0 {
+                    if runtime.feature_count(&rule, |f| f.local_item_count()) != 0 {
                         warn_log(&format!(
                             "WARDROBE_RESPONSE_UNCHANGED route={} request={} local_cape_items={} (check schema and item ids)",
-                            rule.name, id, local_capes::count()
+                            rule.name, id, runtime.feature_count(&rule, |f| f.local_item_count())
                         ));
                     }
                 }
@@ -1568,7 +1559,7 @@ unsafe fn finish_async(h: H, completed: bool) -> Option<(u64, mpsc::Receiver<Asy
                     if matches!(rule.mode, Mode::AppendArray | Mode::PersonaProfile) {
                         warn_log(&format!(
                             "WARDROBE_RESPONSE_REPLACE_FAILED route={} request={} local_cape_items={} error={e}",
-                            rule.name, id, local_capes::count()
+                            rule.name, id, runtime.feature_count(&rule, |f| f.local_item_count())
                         ));
                     }
                 }
@@ -1795,10 +1786,10 @@ unsafe extern "system" fn on_receive(h: H, reserved: H) -> B {
             return ok;
         }
         let Some(rt) = RUNTIME.get() else { return ok };
-        let Some(rule) = rt.cfg.observe_rule(&req.host, &req.path, &req.method) else {
+        let Some(rule) = rt.observe_rule(&req.host, &req.path, &req.method) else {
             return ok;
         };
-        if !rule.enabled {
+        if !rt.rule_enabled(&rule) {
             logger(&format!(
                 "{}: response observed; overlay disabled",
                 rule.name
@@ -1824,7 +1815,10 @@ unsafe extern "system" fn on_receive(h: H, reserved: H) -> B {
             return ok;
         }
     };
-    let limit = rt.cfg.max_capture_bytes.clamp(1024, 16 * 1024 * 1024);
+    let limit = rule
+        .capture_bytes
+        .unwrap_or(rt.cfg.max_capture_bytes)
+        .clamp(1024, 16 * 1024 * 1024);
     if query_number(h, QUERY_CONTENT_LENGTH).is_some_and(|n| n as usize > limit) {
         logger(&format!("{}: content length exceeds limit", rule.name));
         return ok;
@@ -1880,7 +1874,7 @@ unsafe extern "system" fn on_receive(h: H, reserved: H) -> B {
         delivery_logged: false,
     };
     if completed && replay.bytes.len() <= limit {
-        match codec::rewrite(&rt.root, &rule, &body, &replay.bytes, encoding, limit) {
+        match rewrite_response(rt, &rule, &body, &replay.bytes, encoding, limit) {
             Ok(Some(change)) => {
                 let original_len = replay.bytes.len();
                 let replacement_len = change.body.len();
@@ -1895,7 +1889,7 @@ unsafe extern "system" fn on_receive(h: H, reserved: H) -> B {
                 if matches!(rule.mode, Mode::AppendArray | Mode::PersonaProfile) {
                     info_log(&format!(
                         "WARDROBE_RESPONSE_REPLACED route={} request={} local_cape_items={} bytes={replacement_len}",
-                        rule.name, request_id, local_capes::count()
+                        rule.name, request_id, rt.feature_count(&rule, |f| f.local_item_count())
                     ));
                 }
                 debug_log(&format!(
@@ -2186,7 +2180,10 @@ unsafe extern "system" fn on_close(h: H) -> B {
                 return None;
             }
             let name = r.diagnostic_route.clone().unwrap_or_else(|| {
-                if r.host.eq_ignore_ascii_case(persona::LOCAL_HOST) {
+                if RUNTIME
+                    .get()
+                    .is_some_and(|rt| rt.feature_virtual_host(&r.host).is_some())
+                {
                     "local_asset".into()
                 } else {
                     "target_unknown".into()
@@ -2389,9 +2386,24 @@ mod isolation_tests {
                 .is_none()
         );
     }
+    struct TestVirtualFeature;
+    impl Feature for TestVirtualFeature {
+        fn scope(&self) -> &'static str {
+            "test"
+        }
+        fn virtual_host(&self) -> Option<&'static str> {
+            Some("cosmetics.invalid")
+        }
+    }
+    fn test_runtime(cfg: Config) -> Runtime {
+        Runtime {
+            cfg,
+            root: PathBuf::from("."),
+            features: vec![Arc::new(TestVirtualFeature)],
+        }
+    }
     #[test]
     fn disabled_marketplace_routes_are_never_intercepted() {
-        // BLoader 移植：should_intercept 额外受 config.json 总开关控制。
         MASTER_ENABLED.store(true, Ordering::SeqCst);
         let cfg: Config = serde_json::from_str(
             r#"{
@@ -2404,26 +2416,27 @@ mod isolation_tests {
             ]}"#,
         )
         .unwrap();
+        let rt = test_runtime(cfg);
         assert!(!should_intercept(
-            &cfg,
+            &rt,
             "20ca2.playfabapi.com",
             "/Catalog/Search",
             "POST"
         ));
         assert!(!should_intercept(
-            &cfg,
+            &rt,
             "20ca2.playfabapi.com",
             "/SomethingElse",
             "POST"
         ));
         assert!(should_intercept(
-            &cfg,
+            &rt,
             "store.mktpl.minecraft-services.net",
             "/api/v2.0/layout/pages/DressingRoom_Capes",
             "POST"
         ));
         assert!(should_intercept(
-            &cfg,
+            &rt,
             "cosmetics.invalid",
             "/personabinary/00000000-0000-4000-8000-000000000001.zip",
             "GET"
@@ -2435,6 +2448,7 @@ mod isolation_tests {
              "method":"POST","mode":"append_array"}]}"#,
         )
         .unwrap();
+        let off = test_runtime(off);
         assert!(!should_intercept(
             &off,
             "store.mktpl.minecraft-services.net",
@@ -2448,14 +2462,17 @@ mod isolation_tests {
             "GET"
         ));
         MASTER_ENABLED.store(false, Ordering::SeqCst);
-        assert!(
-            !should_intercept(
-                &cfg,
-                "store.mktpl.minecraft-services.net",
-                "/api/v2.0/layout/pages/DressingRoom_Capes",
-                "POST"
-            ),
-            "config.json enable_cosmetics=false must stop every interception"
-        );
+        assert!(!should_intercept(
+            &rt,
+            "store.mktpl.minecraft-services.net",
+            "/api/v2.0/layout/pages/DressingRoom_Capes",
+            "POST"
+        ));
+        assert!(!should_intercept(
+            &rt,
+            "cosmetics.invalid",
+            "/personabinary/test.zip",
+            "GET"
+        ));
     }
 }

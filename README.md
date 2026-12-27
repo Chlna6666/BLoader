@@ -235,7 +235,7 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 | `enable_p2p_redirection` | `false` | P2P 重定向开关 |
 | `enable_mc_bug_fix` | `true` | 内置游戏问题修复，含[解包版文件选择器兼容](docs/UNPACKAGED.md) |
 | `audit_resource_packs` | `false` | 仅在显式开启时对已识别的解包实例做[只读资源包预检](docs/UNPACKAGED.md)，不阻断、不修改文件 |
-| `enable_cosmetics` | `true` | 内置披风模块总开关（详见下文） |
+| `enable_cosmetics` | `true` | 内置披风功能开关（详见下文；加载器网络库与独立修复不受影响） |
 | `enable_custom_cloud_saves` | `false` | 启用自研 XGameSave 自定义云存档（不使用 Xbox/WGS 存储；修改后需重启游戏） |
 | `custom_cloud_saves_root` | `CloudSaves` | 自定义云存档根目录；相对路径以 BLoader 所在目录为基准，也可填绝对路径、映射网络盘或 UNC 共享路径 |
 | `custom_cloud_saves_quota_mb` | `0` | 自定义云存档配额（MiB）；`0` 自动按磁盘/WebDAV 服务器配额显示 |
@@ -246,21 +246,24 @@ BLoader 在 DLL 所在目录读取 `config.json`。常用配置：
 | `custom_cloud_saves_s3_path_style` | `true` | path-style 寻址（`endpoint/bucket`）；本地 S3 服务通常需要 |
 | `custom_cloud_saves_webdav_endpoint` | `""` | WebDAV 集合地址（如 `https://host/dav/saves/`）；非空时优先使用 WebDAV 后端，无本机缓存 |
 | `custom_cloud_saves_webdav_prefix` | `bloader` | WebDAV 对象前缀；实际路径为 `<prefix>/<configurationId>/containers/...` |
-| `custom_cloud_saves_credential` | `""` | S3/WebDAV 凭据标识，由启动器写入；BLoader 据此从 Windows 凭据管理器读取密封的密钥对 |
+| `custom_cloud_saves_credential` | `""` | S3/WebDAV 凭据标识，由启动器写入；BLoader 据此从 Windows 凭据管理器读取密封的密钥对。Wine/Proton 下启动器改为随托管会话通道送来同一密封密钥对，BLoader 优先使用它，不读取系统凭据库 |
 | `custom_cloud_saves_isolate_users` | `true` | 按 XUID 隔离每个账户的自定义云存档（`<configurationId>/users/<XUID>/...`），需要已识别的玩家账号；设为 `false` 使用共享存储 |
 
-XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。
+XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Minecraft PID 创建并认证的有效会话激活；自定义云存档由上方 `enable_custom_cloud_saves` 独立控制，两者同时启用时共用 `QueryApiImpl` Hook 与官方 trampoline。游戏运行中收到新的托管会话时，若由进程内 Rust `xgameruntime.dll` 托管 XUser，BLoader 会把新会话再次经 `XGameRuntimeSetHostSession` 转交给它（否则更新 BLoader 内置 XUser 桥接）。
 
 ## 自定义云存档与增量备份
 
-自定义云存档是 Windows Win32 GDK 的可选测试功能，默认关闭。游戏使用用户明确选择的
-存储，无需依赖本机官方 WGS 缓存：
+自定义云存档是 Windows Win32 GDK 与 Linux（Proton/Wine）GDK 的可选测试功能，默认关闭。
+Linux 下由启动器把存储位置换算为 Wine `Z:` 路径，远程凭据经托管会话通道送入。游戏使用
+用户明确选择的存储，无需依赖本机官方 WGS 缓存：
 
 - **存储后端**：HTTPS WebDAV、S3 兼容对象存储、本地同步文件夹；支持选定存储、
   连接检查、配额和单独玩家的存档范围。多账号隔离默认开启。
 - **游戏内存档**：BLoader 管理容器及数据块的查询、读写、更新和错误反馈。更新处理
   游戏提出的实际变更，不要求每次保存都上传整份世界归档。
 - **安全配置**：远程凭据由 BMCBL 管理并保存于系统凭据库，地址和存储配置与凭据关联。
+  Wine/Proton 下启动器把同一密封密钥对（密钥与 AES-256-GCM 密文）随一次性托管会话通道交给
+  BLoader，由 BLoader 按当前存储配置解封；明文不经过通道，也不写入注册表、环境变量或文件。
   HTTPS 连接失败时报告错误，不静默改写其他位置。
 - **启动器管理**：BMCBL 可以从选定存储浏览、导出和备份自定义存档，也能读取本机官方 WGS
   缓存中的存档副本。独立的地图增量快照复用已有数据块，支持校验与恢复到新位置。
@@ -271,13 +274,13 @@ XUser Bridge 本身不使用 `config.json` 开关。它只由 BMCBL 为当前 Mi
 
 ## 内置披风模块
 
-移植自 [Chlna6666/Cosmetics](https://github.com/Chlna6666/Cosmetics)（同作者、GPL-3.0-only），内置于 BLoader.dll，OEP 前安装 WinHTTP 钩子。功能：向更衣室披风页追加本地披风、为本地商品合成 PlayFab 目录响应、从内存下发虚拟 persona ZIP 与缩略图。**默认开启、仅本地披风**——不包含任何 Bedrock-Cosmos 内置数据，目录元数据仅接受本地虚拟资源，不联系任何第三方目录/订阅服务，不改动账号数据与官方缓存。内置披风仅使用固定本地 HTTP 规则与游戏 `com.mojang/capes` 中的资源，不加载旧 `mods/Cosmetics` 配置或资源。
+移植自 [Chlna6666/Cosmetics](https://github.com/Chlna6666/Cosmetics)（同作者、GPL-3.0-only），内置于 BLoader.dll，OEP 前安装 WinHTTP 钩子。功能：向更衣室披风页追加本地披风、为本地商品合成 PlayFab 目录响应、从内存下发虚拟 persona ZIP 与缩略图，并在本地视图自动剔除目录已下架、无法解析的 Persona `/f` 部件（观察 `Catalog/Search` 空结果后修复 `appearance/retrieve` 响应，不写账号数据）。**默认开启、仅本地披风**——不包含任何 Bedrock-Cosmos 内置数据，目录元数据仅接受本地虚拟资源，不联系任何第三方目录/订阅服务，不改动账号数据与官方缓存。内置披风仅使用固定本地 HTTP 规则与游戏 `com.mojang/capes` 中的资源，不加载旧 `mods/Cosmetics` 配置或资源。
 
 完整实现文档（架构 / WinHTTP 钩子层 / 规则引擎 / 三种披风包格式 / UUID 派生 / persona 生成器 / 扫描根 / 日志 / 部署）见 [docs/COSMETICS.md](docs/COSMETICS.md)。以下为速览。
 
 ### 配置
 
-- `enable_cosmetics`（默认 `true`）：总开关。运行时关闭立即停止拦截；重新开启需重启游戏。
+- `enable_cosmetics`（默认 `true`）：披风功能开关。运行时关闭立即停止披风相关的拦截与注入，重新开启即时生效；加载器网络库与独立修复功能继续工作。
 披风 HTTP 规则固定内建，生成纹理规范化为 64×32；不再读取 `cosmetics.json`、`overrides/`，也没有实验性纹理模式配置。
 
 ### 披风包位置与格式

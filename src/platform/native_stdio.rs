@@ -141,8 +141,10 @@ pub unsafe fn install_process_capture() {
         let _ = SetStdHandle(STD_ERROR_HANDLE, stderr_handle);
     }
 
-    let redirect = unsafe { CrtRedirect::install(stdout_handle, stderr_handle) };
-    std::mem::forget(redirect);
+    // Rebinding CRT fd 1/2 with `_dup2`/`_flushall` while Minecraft is still
+    // starting can race with its own CRT initialization and intermittently
+    // deadlock the game before its first frame. Win32 std handles and the
+    // OutputDebugString hooks still capture the game's console/debug output.
 
     spawn_pipe_reader(stdout_read, None, "stdout");
     spawn_pipe_reader(stderr_read, None, "stderr");

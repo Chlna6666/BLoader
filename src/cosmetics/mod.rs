@@ -1,49 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! BLoader 内置披风模块（Cosmetics 移植）。
 //!
 //! 来源：https://github.com/Chlna6666/Cosmetics（同作者、GPL-3.0-only）。
-//! 通过 WinHTTP 边界内的响应覆盖向更衣室披风页追加本地披风条目、
-//! 为本地商品合成 PlayFab 目录响应，并从内存下发虚拟 persona ZIP。
-//! 不拦截 TLS、不修改账号数据、不触碰官方 premium_cache。
+//! 本模块只提供披风/本地 Persona 资源与 JSON 覆盖规则；所有 WinHTTP 钩子、
+//! 请求表、响应捕获与回放都由 [`crate::network`] 统一承载。模块以
+//! [`crate::network::Feature`] 形式注册，不自行安装任何网络钩子。
 //!
 //! 与独立 DLL 的差异：
-//! - 内置于 BLoader.dll，bootstrap 阶段（OEP 前）安装钩子，
-//!   覆盖启动期 marketplace 请求（独立 DLL 的迟到注入会漏掉）；
-//! - 内嵌 Bedrock-Cosmos 元数据预设与内嵌默认 cosmetics.json 全部移除，
-//!   规则完全来自外部 `cosmetics.json`（缺失时使用本地化默认规则，
-//!   不含任何 Cosmos 条目）；
+//! - 规则完全由外部 `cosmetics.json`（缺失时使用内置默认规则）驱动；
 //! - 披风包除原 ZIP 外支持解包文件夹，并可扫描游戏 com.mojang 的
 //!   `capes/` 目录（GDK/UWP/预览/重定向感知，见 `cape_roots`）；
 //! - 高像素披风纹理固定规范到 64x32，避免玩家披风不显示、鞘翅正常。
 pub mod cape_roots;
 pub mod cape_sections;
 mod community_capes;
-pub mod codec;
-pub mod debug;
-pub mod diagnostics;
 pub mod local_capes;
+pub mod overlay;
 pub mod persona;
 pub mod persona_pack;
-pub mod response;
-mod winhttp;
 
-/// Native WinHTTP callbacks can fault in libHttpClient.dll while BLoader is
-/// still on the stack. The crash handler uses this context for attribution.
-pub(crate) fn inside_game_callback() -> bool {
-    winhttp::inside_game_callback()
-}
-
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::Config;
+use crate::network::{self, Feature, Rule};
 use crate::platform::logging;
 
-static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static CREATED: AtomicBool = AtomicBool::new(false);
 
-
-/// Built-in HTTP rules are immutable and local-only. No standalone
-/// Cosmetics config or overlay files are read during game startup.
+/// Built-in HTTP rules for the cape module. The shared network engine merges
+/// these with other built-in loader features (for example Persona repair).
 const DEFAULT_RULES_JSON: &str = r#"{
   "enabled": true,
   "max_capture_bytes": 4194304,
@@ -79,107 +68,176 @@ const DEFAULT_RULES_JSON: &str = r#"{
   ]
 }"#;
 
-fn default_rules() -> response::Config {
+fn default_rules() -> network::Config {
     serde_json::from_str(DEFAULT_RULES_JSON).expect("built-in cosmetics rules JSON is valid")
 }
 
-/// bootstrap 装配入口（在 network_hook::install 之后、OEP 之前调用）。
-pub fn install(config: &Config, game_dir: &Path) -> bool {
-    INSTALL_ATTEMPTED.store(true, Ordering::SeqCst);
-    winhttp::set_master_enabled(config.enable_cosmetics);
-    if !config.enable_cosmetics {
-        logging::scoped_info_message(
-            "cosmetics",
-            "Built-in cosmetics disabled by config; WinHTTP hooks not installed.",
+struct CosmeticsFeature {
+    locale: String,
+    cape_roots: Vec<PathBuf>,
+    community_enabled: bool,
+}
+
+impl Feature for CosmeticsFeature {
+    fn scope(&self) -> &'static str {
+        "cosmetics"
+    }
+    fn enabled(&self) -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+    fn rules(&self) -> Vec<Rule> {
+        default_rules().rules
+    }
+    fn virtual_host(&self) -> Option<&'static str> {
+        Some(persona::LOCAL_HOST)
+    }
+    fn asset(&self, path: &str) -> Option<(Vec<u8>, bool)> {
+        if let Some((bytes, kind)) = local_capes::asset(path) {
+            return Some((bytes.to_vec(), kind == local_capes::AssetType::Png));
+        }
+        community_capes::asset(path)
+            .map(|(bytes, kind)| (bytes, kind == local_capes::AssetType::Png))
+    }
+    fn catalog_lookup(&self, item_id: &str) -> Option<Vec<u8>> {
+        local_capes::catalog(item_id)
+            .map(ToOwned::to_owned)
+            .or_else(|| community_capes::catalog(item_id))
+    }
+    fn rewrite_rule(
+        &self,
+        base: &Path,
+        rule: &Rule,
+        request: &[u8],
+        body: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        overlay::overlay(base, rule, request, body)
+    }
+    fn prepare(&self) {
+        let registry = local_capes::initialize(&self.cape_roots, &self.locale);
+        let logger = |message: &str| logging::scoped_debug_message("cosmetics", message);
+        let info_log = |message: &str| logging::scoped_info_message("cosmetics", message);
+        let warn_log = |message: &str| logging::scoped_warn_message("cosmetics", message);
+        logger("============================================================");
+        logger(&format!(
+            "BLoader {} built-in cosmetics | origin=Chlna6666/Cosmetics | license=GPL-3.0-only",
+            crate::platform::build_info::VERSION
+        ));
+        logger("Source: https://github.com/Chlna6666/Cosmetics");
+        logger(
+            "Scope: local cape catalog, virtual thumbnails and Persona download; no Minecraft skin/equip hook",
         );
-        return true;
+        logger("logs=bloader latest.log scope=cosmetics persona_atlas=64x32");
+        logger(&format!(
+            "local_capes ZIP_SCAN complete discovered={} validated={} rejected={} skipped={} roots={} registered_items={} registered_assets={} native_persona={} generated_persona={} in_game_loaded=UNVERIFIED",
+            registry.discovered_packs,
+            registry.accepted,
+            registry.rejected,
+            registry
+                .discovered_packs
+                .saturating_sub(registry.accepted + registry.rejected),
+            registry.discovered_roots,
+            local_capes::count(),
+            registry.asset_count(),
+            registry.native_payloads,
+            registry.generated_persona_payloads
+        ));
+        for diagnostic in &registry.diagnostics {
+            if let Some(reason) = diagnostic.strip_prefix("CAPE_REJECTED ") {
+                warn_log(&format!("cape pack rejected: {reason}"));
+            } else {
+                logger(&format!("local_capes: {diagnostic}"));
+            }
+        }
+        info_log(&format!(
+            "cape scan discovered={} loaded={} failed={} items={} candidate_roots={} existing_cape_roots={}",
+            registry.discovered_packs,
+            registry.accepted,
+            registry.rejected,
+            local_capes::count(),
+            self.cape_roots.len(),
+            registry.discovered_roots
+        ));
+        if registry.discovered_packs == 0 {
+            info_log(
+                "no local cape packs found in the instance's com.mojang/capes roots; the wardrobe cannot display imported capes until resources are discovered",
+            );
+        }
+        for item in local_capes::items() {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let name = item.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+            let author = item
+                .get("creatorName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let pack_id = item
+                .pointer("/packIdentity/0/uuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let pack_version = item
+                .pointer("/packIdentity/0/version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            logger(&format!(
+                "local_capes ITEM_REGISTERED name={name} author={author} item_uuid={id} pack_uuid={pack_id} pack_version={pack_version} game_loaded=UNVERIFIED"
+            ));
+        }
+        logger("official_cape_preview: client-only UI projection, not authenticated entitlements");
+        logger(
+            "No third-party catalog or entitlement service is contacted; original account receipts remain untouched",
+        );
+        // Synchronously pre-register cached community capes before the first
+        // game wardrobe request. Disk I/O only; never waits for the CDN.
+        community_capes::preload(
+            crate::platform::utils::get_loader_directory()
+                .join("cache")
+                .join("community-capes"),
+            self.locale.clone(),
+            self.community_enabled,
+        );
     }
-
-    if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
-        return true;
+    fn local_item_count(&self) -> usize {
+        local_capes::count()
     }
+}
 
-    let cfg = default_rules();
-    // In local-only mode the HTTP overlay never reads this path. Keep it
-    // within BLoader's own namespace, never under mods/Cosmetics.
-    let root = game_dir.join("BLoader");
+/// Builds the cosmetics feature for the shared network engine. Bootstrap
+/// passes the returned feature to [`crate::network::install`].
+pub fn feature(config: &Config, game_dir: &Path) -> Arc<dyn Feature> {
+    CREATED.store(true, Ordering::SeqCst);
+    ENABLED.store(config.enable_cosmetics, Ordering::SeqCst);
     let roots = cape_roots::resolve_roots(config, game_dir);
-    if let Err(error) = winhttp::set_runtime(
-        cfg,
-        root,
-        roots,
-        config.default_locale.clone(),
-    ) {
-        logging::scoped_error_message(
-            "cosmetics",
-            &format!("runtime init failed; game remains unmodified: {error}"),
-        );
-        HOOK_INSTALLED.store(false, Ordering::SeqCst);
-        return false;
-    }
-
-    // Prepare the immutable local cape catalog before exposing any network
-    // hook. The wardrobe never waits for a ZIP scan or image decoding from a
-    // WinHTTP callback, and every synthetic response reads only cached bytes.
-    // Missing thumbnails can be generated separately in a future cache job.
-    winhttp::prepare_local_resources();
-
-    // Synchronously pre-register the last cached community capes before the
-    // first game wardrobe request. Disk I/O only; never wait for the CDN.
-    community_capes::preload(
-        crate::platform::utils::get_loader_directory()
-            .join("cache")
-            .join("community-capes"),
-        config.default_locale.clone(),
-        config.enable_community_capes,
-    );
-
-    if let Err(error) = unsafe { winhttp::install() } {
-        logging::scoped_error_message(
-            "cosmetics",
-            &format!("hook install failed; game remains unmodified: {error}"),
-        );
-        HOOK_INSTALLED.store(false, Ordering::SeqCst);
-        return false;
-    }
-    logging::scoped_info_message(
-        "cosmetics",
-        "local cape resources ready; WinHTTP hooks installed before OEP; config_source=builtin",
-    );
-    true
+    Arc::new(CosmeticsFeature {
+        locale: config.default_locale.clone(),
+        cape_roots: roots,
+        community_enabled: config.enable_community_capes,
+    })
 }
 
 /// Bootstrap calls this after the critical startup interval. Already
-/// downloaded offers are still available synchronously via preload().
+/// downloaded offers are still available synchronously through prepare().
 pub fn refresh_community_after_startup() {
-    if HOOK_INSTALLED.load(Ordering::Acquire) {
+    if CREATED.load(Ordering::Acquire) && ENABLED.load(Ordering::Acquire) {
         community_capes::refresh();
     }
 }
 
 /// config.json 热重载扇出点（Config::apply_update 调用）。
 pub fn update_config(config: &Config) {
-    winhttp::set_master_enabled(config.enable_cosmetics);
+    ENABLED.store(config.enable_cosmetics, Ordering::SeqCst);
     community_capes::set_enabled(config.enable_cosmetics && config.enable_community_capes);
-    // 仅在启动装配已尝试过后才提示；bootstrap 里 apply_update 先于 install
-    // 执行，此前的状态变化不应触发"需要重启"提示。
-    if INSTALL_ATTEMPTED.load(Ordering::SeqCst)
-        && !HOOK_INSTALLED.load(Ordering::SeqCst)
-        && config.enable_cosmetics
-    {
-        logging::scoped_info_message(
-            "cosmetics",
-            "enable_cosmetics turned on after startup; restart the game to install WinHTTP hooks.",
-        );
-    }
+}
+
+/// 独立 Cosmetics.dll 抑制判断：内置启用时跳过同名原生 mod 包，
+/// 避免两套 WinHTTP 钩子叠加。内置模块不会复用第三方 Mod 数据目录。
+pub fn should_suppress_native_mod(package_name: &str) -> bool {
+    // DllMain 预加载阶段每个包都会查询一次；结果缓存（重启生效）。
+    static BUILTIN_ENABLED_EARLY: OnceLock<bool> = OnceLock::new();
+    let enabled = *BUILTIN_ENABLED_EARLY.get_or_init(builtin_enabled_early);
+    enabled && matches_suppressed_name(package_name)
 }
 
 /// 早期（DllMain 预加载阶段，先于 Config::load）判断内置披风是否启用。
-/// 直接读 config.json，不触发 schema 重写等副作用。
 fn builtin_enabled_early() -> bool {
-    // The startup policy uses Config::load() before the preload phase.
-    // Use identical defaults here even if the config is absent or malformed:
-    // otherwise an independent Cosmetics.dll can load before the embedded hook.
     let default = crate::config::Config::default().enable_cosmetics;
     let path = crate::config::config_file_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -194,15 +252,6 @@ fn builtin_enabled_early() -> bool {
         .unwrap_or(default)
 }
 
-/// 独立 Cosmetics.dll 抑制判断：内置启用时跳过同名原生 mod 包，
-/// 避免两套 WinHTTP 钩子叠加。内置模块不会复用第三方 Mod 数据目录。
-pub fn should_suppress_native_mod(package_name: &str) -> bool {
-    // DllMain 预加载阶段每个包都会查询一次；结果缓存（重启生效）。
-    static BUILTIN_ENABLED_EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *BUILTIN_ENABLED_EARLY.get_or_init(builtin_enabled_early);
-    enabled && matches_suppressed_name(package_name)
-}
-
 fn matches_suppressed_name(package_name: &str) -> bool {
     package_name.eq_ignore_ascii_case("Cosmetics")
 }
@@ -214,16 +263,18 @@ mod tests {
     #[test]
     fn built_in_local_cape_navigation_is_enabled() {
         let rules = default_rules();
-        let profile = rules.rules.iter().find(|rule| {
-            rule.path == "/api/v2.0/layout/pages/DressingRoom_PersonaProfile"
-        }).expect("PersonaProfile local navigation rule");
+        let profile = rules
+            .rules
+            .iter()
+            .find(|rule| rule.path == "/api/v2.0/layout/pages/DressingRoom_PersonaProfile")
+            .expect("PersonaProfile local navigation rule");
         assert!(profile.local_only);
         assert!(profile.enabled);
-        assert!(matches!(profile.mode, response::Mode::PersonaProfile));
+        assert!(matches!(profile.mode, network::Mode::PersonaProfile));
     }
 
     #[test]
-    fn default_rules_are_local_only_without_cosmos_entries() {
+    fn builtin_cosmetics_rules_are_local_only_without_cosmos_entries() {
         let rules = default_rules();
         assert!(rules.enabled);
         assert_eq!(rules.rules.len(), 3);

@@ -722,7 +722,7 @@ fn determine_attribution(
             mod_version: None,
             mod_kind: None,
             mod_path: None,
-            active_phase: Some(if crate::cosmetics::inside_game_callback() {
+            active_phase: Some(if crate::network::inside_game_callback() {
                 "cosmetics-winhttp-game-callback".to_string()
             } else {
                 "native-interop".to_string()
@@ -737,7 +737,7 @@ fn determine_attribution(
         };
     }
 
-    if crate::cosmetics::inside_game_callback() {
+    if crate::network::inside_game_callback() {
         return CrashAttribution {
             owner_type: "loader-hook-callback".to_string(),
             mod_id: None,

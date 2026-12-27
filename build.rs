@@ -42,6 +42,10 @@ fn main() {
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
         let mut res = winres::WindowsResource::new();
+        if let Ok(toolkit) = env::var("BLOADER_WINRES_TOOLKIT") {
+            res.set_toolkit_path(&toolkit);
+        }
+        println!("cargo:rerun-if-env-changed=BLOADER_WINRES_TOOLKIT");
         let pkg_version = env::var("CARGO_PKG_VERSION").unwrap();
         let version_win = format!("{}.0", pkg_version);
         res.set("FileVersion", &version_win);
