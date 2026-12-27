@@ -1,5 +1,15 @@
 ## Unreleased
 
+## 0.2.130 (2026-12-27)
+
+- 新增加载器统一网络库 `src/network/`：集中安装 WinHTTP 钩子并统一管理请求表、规则匹配、响应捕获、有界解码与改写/回放，内置功能通过 `Feature` 注册规则与处理器，不再各自安装网络钩子。
+- 新增内置修复模块 `src/fixes/`（`persona_repair`）：自动观察 `Catalog/Search` 对单个 Persona 部件的空结果并持久化到 `cache/persona-unresolvable.json`，在 `appearance/retrieve` 响应中从本地视图剔除已下架的 `/f` 部件，修复“下架部件导致整条外观加载失败”；不修改账号数据，下次更衣室保存即可同步服务端档案与头像。
+- 内置披风模块改为 `network::Feature` 的形式提供本地披风/目录规则与 JSON 覆盖；`enable_cosmetics` 仅控制披风功能，加载器网络库与独立修复继续工作。
+- Linux/UMU（Proton）托管账号：支持通过匿名 stderr 引导帧与抽象 Unix 套接字验证并接收 BMCBL 托管的同一份已认证会话，在进程内转发给 Rust `xgameruntime.dll`，账号凭据不写入 Wine 注册表、环境变量、命令行或临时文件；支持运行中的会话更新与账号切换。
+- Wine/Proton 下的自定义云存档：启动器将密封的存储凭据随会话文档通过一次性通道送入（不落盘），BLoader 在转交会话前取出并在当前存储配置下解封，优先于系统凭据库使用。
+- 修复启动阶段 STDIO 捕获可能与游戏 CRT 初始化竞争导致的偶发卡死：不再重绑 CRT fd 1/2，保留 Win32 标准句柄与 OutputDebugString 日志捕获。
+- 交叉编译支持：补充 MinHook 需要的 MSVC `__movsb` 内建符号（`src/platform/msvc_intrinsics.rs`），并支持通过 `BLOADER_WINRES_TOOLKIT` 指定资源编译工具链。
+
 ## 0.2.129 (2026-12-20)
 
 - 自定义云存档的 S3/WebDAV 凭据不再写入 `config.json`：由启动器密封后存入 Windows 凭据管理器，BLoader 按后端与连接设置解封；解封后的密钥在释放时清零，日志不再输出端点和根目录。
