@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.2.132 (2026-12-30)
+
+- `BLoaderCrashLogger.exe` 增加与加载器一致的 Windows PE 版本资源（FileVersion/ProductVersion、ProductName、FileDescription、CompanyName、LegalCopyright、OriginalFilename、Comments），版本号随 BLoader 发布更新。
+- BMCBL 部署 BLoader.dll 与 BLoaderCrashLogger.exe 时优先读取 Windows PE FileVersion 资源判断是否需要更新，缺失版本资源时回退字节比较。
+
 ## 0.2.131 (2026-12-30)
 
 - 修复 WinHTTP 异步 hooks 同时返回同步成功并投递回调的双重完成协议错误：排队回调时统一返回 FALSE + `ERROR_IO_PENDING`，消除 libHttpClient 在额外完成回调中访问已释放状态导致的 `0xC0000005`/`0xC0000409` 崩溃路径。
