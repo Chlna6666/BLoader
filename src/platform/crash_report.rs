@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::slice;
@@ -28,7 +29,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
 };
 use windows::core::PCWSTR;
 
@@ -402,6 +403,7 @@ pub fn spawn_external_logger(module_handle: usize) {
         .arg(build_info::VERSION)
         .arg("--game-version")
         .arg(game_version)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
     {
         Ok(_) => logging::write_bootstrap_marker(&format!(

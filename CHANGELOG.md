@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.133 (2026-12-30)
+
+- 外部崩溃捕获 `BLoaderCrashLogger.exe` 以 `CREATE_NO_WINDOW` 启动，避免从无控制台的游戏进程启动时弹出控制台窗口。
+
 ## 0.2.132 (2026-12-30)
 
 - `BLoaderCrashLogger.exe` 增加与加载器一致的 Windows PE 版本资源（FileVersion/ProductVersion、ProductName、FileDescription、CompanyName、LegalCopyright、OriginalFilename、Comments），版本号随 BLoader 发布更新。
