@@ -43,6 +43,7 @@ static LAST_REPORT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static LAST_EXCEPTION_SIGNATURE: AtomicU64 = AtomicU64::new(0);
 static SYMBOLS_READY: OnceLock<bool> = OnceLock::new();
 static EXTERNAL_LOGGER_STARTED: AtomicBool = AtomicBool::new(false);
+static CRASH_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
 // First-chance observations are evidence, not proof of a fatal exception.
 // This pre-opened file is only written with a fixed-size stack buffer in VEH;
 // do not call DbgHelp, heap allocation or MiniDumpWriteDump in the handler.
@@ -50,12 +51,16 @@ struct PassiveGameExceptionWitness {
     file: File,
     exe_base: usize,
     exe_end: usize,
+    loader_base: usize,
+    loader_end: usize,
 }
 static GAME_EXCEPTION_WITNESS: OnceLock<PassiveGameExceptionWitness> = OnceLock::new();
 static GAME_EXCEPTION_WRITING: AtomicBool = AtomicBool::new(false);
+static GAME_EXCEPTION_COUNT: AtomicU64 = AtomicU64::new(0);
+const MAX_WITNESS_RECORDS: u64 = 1024;
 
 struct FixedExceptionLine {
-    data: [u8; 256],
+    data: [u8; 512],
     len: usize,
 }
 impl std::fmt::Write for FixedExceptionLine {
@@ -70,8 +75,43 @@ impl std::fmt::Write for FixedExceptionLine {
     }
 }
 
-fn is_game_access_violation(code: u32, address: usize, base: usize, end: usize) -> bool {
-    code == 0xC0000005 && base != 0 && address >= base && address < end
+fn is_tracked_fatal_exception(code: u32) -> bool {
+    matches!(
+        code,
+        0xC000_0005 // STATUS_ACCESS_VIOLATION
+            | 0xC000_0006 // STATUS_IN_PAGE_ERROR
+            | 0xC000_001D // STATUS_ILLEGAL_INSTRUCTION
+            | 0xC000_0025 // STATUS_NONCONTINUABLE_EXCEPTION
+            | 0xC000_0094 // STATUS_INTEGER_DIVIDE_BY_ZERO
+            | 0xC000_0096 // STATUS_PRIVILEGED_INSTRUCTION
+            | 0xC000_00FD // STATUS_STACK_OVERFLOW
+            | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN / fast-fail
+            | 0xC000_041D // STATUS_ASSERTION_FAILURE
+            | 0xC000_0602 // STATUS_FAIL_FAST_EXCEPTION
+            | 0x4000_0015 // STATUS_FATAL_APP_EXIT
+    )
+}
+
+fn module_range(module: HMODULE) -> Option<(usize, usize)> {
+    if module.is_invalid() {
+        return None;
+    }
+    let mut info = MODULEINFO::default();
+    if unsafe {
+        GetModuleInformation(
+            GetCurrentProcess(),
+            module,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let base = info.lpBaseOfDll as usize;
+    let end = base.checked_add(info.SizeOfImage as usize)?;
+    Some((base, end))
 }
 
 /// Install a non-invasive crash witness for the game's executable before
@@ -84,24 +124,14 @@ pub fn enable_passive_game_exception_observer() {
     let Ok(exe) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
         return;
     };
-    let mut module = MODULEINFO::default();
-    if unsafe {
-        GetModuleInformation(
-            GetCurrentProcess(),
-            exe,
-            &mut module,
-            std::mem::size_of::<MODULEINFO>() as u32,
-        )
-    }.is_err() {
-        return;
-    }
-    let exe_base = module.lpBaseOfDll as usize;
-    let Some(exe_end) = exe_base.checked_add(module.SizeOfImage as usize) else {
+    let Some((exe_base, exe_end)) = module_range(exe) else {
         return;
     };
+    let loader = HMODULE(crate::platform::utils::loader_module_handle() as *mut _);
+    let (loader_base, loader_end) = module_range(loader).unwrap_or((0, 0));
     let output = prepare_crash_dir().join(format!(
-        "exception-first-chance-pid-{}.log",
-        unsafe { GetCurrentProcessId() },
+        "crash-first-chance-witness-{}.log",
+        Local::now().format("%Y%m%d-%H%M%S-%3f")
     ));
     match OpenOptions::new().create(true).append(true).open(&output) {
         Ok(file) => {
@@ -109,6 +139,8 @@ pub fn enable_passive_game_exception_observer() {
                 file,
                 exe_base,
                 exe_end,
+                loader_base,
+                loader_end,
             }).is_ok() {
                 logging::scoped_info_message(
                     "crash-report",
@@ -126,7 +158,14 @@ pub fn enable_passive_game_exception_observer() {
     }
 }
 
+pub fn set_capture_enabled(enabled: bool) {
+    CRASH_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
 unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTERS) {
+    if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let Some(witness) = GAME_EXCEPTION_WITNESS.get() else { return };
     if exception.is_null() || (*exception).ExceptionRecord.is_null() {
         return;
@@ -134,7 +173,10 @@ unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTE
     let record = &*(*exception).ExceptionRecord;
     let code = record.ExceptionCode.0 as u32;
     let fault = record.ExceptionAddress as usize;
-    if !is_game_access_violation(code, fault, witness.exe_base, witness.exe_end) {
+    if !is_tracked_fatal_exception(code) {
+        return;
+    }
+    if GAME_EXCEPTION_COUNT.fetch_add(1, Ordering::Relaxed) >= MAX_WITNESS_RECORDS {
         return;
     }
     // Avoid callback reentry while writing the tiny append-only witness record.
@@ -143,7 +185,7 @@ unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTE
     }
     let last_error = GetLastError();
     let mut line = FixedExceptionLine {
-        data: [0u8; 256],
+        data: [0u8; 512],
         len: 0,
     };
     let access = if record.NumberParameters >= 1 {
@@ -156,12 +198,36 @@ unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTE
     } else {
         u64::MAX
     };
+    #[cfg(target_arch = "x86_64")]
+    let (rip, rsp, rbp) = if (*exception).ContextRecord.is_null() {
+        (0usize, 0usize, 0usize)
+    } else {
+        let context = &*(*exception).ContextRecord;
+        (context.Rip as usize, context.Rsp as usize, context.Rbp as usize)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (rip, rsp, rbp) = (0usize, 0usize, 0usize);
     let _ = write!(
         &mut line,
-        "phase=first_chance code=0x{code:08X} thread={} fault=0x{fault:X} exe_rva=0x{:X} access={} target=0x{target:X}\r\n",
+        "phase=first_chance code=0x{code:08X} flags=0x{:08X} thread={} fault=0x{fault:X} ",
+        record.ExceptionFlags,
         GetCurrentThreadId(),
-        fault - witness.exe_base,
-        access
+    );
+    match fault.checked_sub(witness.exe_base)
+        .filter(|_| witness.exe_base != 0 && fault < witness.exe_end)
+    {
+        Some(rva) => { let _ = write!(&mut line, "exe_rva=0x{rva:X} "); }
+        None => { let _ = line.write_str("exe_rva=- "); }
+    }
+    match fault.checked_sub(witness.loader_base)
+        .filter(|_| witness.loader_base != 0 && fault < witness.loader_end)
+    {
+        Some(rva) => { let _ = write!(&mut line, "loader_rva=0x{rva:X} "); }
+        None => { let _ = line.write_str("loader_rva=- "); }
+    }
+    let _ = write!(
+        &mut line,
+        "access={access} target=0x{target:X} rip=0x{rip:X} rsp=0x{rsp:X} rbp=0x{rbp:X}\r\n",
     );
     let mut handle = &witness.file;
     let _ = handle.write_all(&line.data[..line.len]);
@@ -291,6 +357,20 @@ pub fn rearm_unhandled_filter(reason: &str) {
 }
 
 pub fn spawn_external_logger(module_handle: usize) {
+    if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) {
+        logging::write_bootstrap_marker(
+            "crash_report.external_logger.skipped reason=config-disabled",
+        );
+        return;
+    }
+    // LeviLamina ships its own exception/crash capture (Raw SEH, stack and
+    // dump ownership). The external debugger would only compete with it.
+    if crate::bootstrap::preloader_proxy::is_module_present("LeviLamina.dll") {
+        logging::write_bootstrap_marker(
+            "crash_report.external_logger.skipped reason=levilamina-present",
+        );
+        return;
+    }
     if file_io_policy::legacy_uwp_no_write() {
         logging::write_bootstrap_marker(
             "crash_report.external_logger.skipped reason=legacy-uwp-no-file-write",
@@ -312,11 +392,16 @@ pub fn spawn_external_logger(module_handle: usize) {
 
     let out_dir = prepare_crash_dir();
     let pid = unsafe { GetCurrentProcessId() };
+    let game_version = crate::platform::file_io_policy::host_version().unwrap_or("unknown");
     match Command::new(&logger_path)
         .arg("--pid")
         .arg(pid.to_string())
         .arg("--out")
         .arg(out_dir.as_os_str())
+        .arg("--loader-version")
+        .arg(build_info::VERSION)
+        .arg("--game-version")
+        .arg(game_version)
         .spawn()
     {
         Ok(_) => logging::write_bootstrap_marker(&format!(
@@ -372,6 +457,9 @@ unsafe extern "C" fn purecall_handler() {
 }
 
 unsafe fn capture_exception(exception: *const EXCEPTION_POINTERS, phase: &str, show_dialog: bool) {
+    if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let Some(_capture_guard) = CaptureGuard::enter() else {
         return;
     };
@@ -624,8 +712,11 @@ unsafe fn should_capture_veh_exception(exception: *const EXCEPTION_POINTERS) -> 
     // Do not preempt external CrashLogger for faults in LeviLamina or
     // Minecraft. The BLoader handler only snapshots its own noncontinuable
     // failures; native runtime faults belong to the runtime's last-chance
-    // exception filter.
+    // exception filter. BLoader-owned runtime modules and every Mod DLL under
+    // a mods directory are captured here as well.
     module.ends_with("bloader.dll")
+        || module.contains("\\mods\\")
+        || module.contains("/mods/")
 }
 
 fn crash_signature(code: u32, address: usize, thread_id: u32) -> u64 {
@@ -834,6 +925,9 @@ pub fn capture_rust_panic(details: &str, show_dialog: bool) {
 }
 
 fn capture_manual_failure(phase: &str, title: &str, details: &str, show_dialog: bool) {
+    if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let Some(_capture_guard) = CaptureGuard::enter() else {
         return;
     };
@@ -1329,10 +1423,37 @@ fn external_logger_path(module_handle: usize) -> Option<PathBuf> {
     }
 }
 
+fn module_base_from_address(address: usize) -> Option<usize> {
+    if address == 0 {
+        return None;
+    }
+    unsafe {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        if VirtualQuery(
+            Some(address as *const _),
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) == 0
+        {
+            return None;
+        }
+        let module = HMODULE(mbi.AllocationBase);
+        if module.is_invalid() {
+            return None;
+        }
+        Some(module.0 as usize)
+    }
+}
+
 fn symbolize_address(address: usize) -> String {
     let module = module_path_from_address(address);
-    let mut line = format!("0x{:X} {}", address, module);
+    let mut line = if let Some(base) = module_base_from_address(address) {
+        format!("0x{address:X} {module}+0x{:X}", address.saturating_sub(base))
+    } else {
+        format!("0x{address:X} {module}")
+    };
 
+    // Without PDB/symbols the module+offset above is still valid evidence.
     if address == 0 || !ensure_symbols_initialized() {
         return line;
     }
@@ -1415,19 +1536,21 @@ mod passive_witness_tests {
     use super::*;
 
     #[test]
-    fn only_game_executable_access_violations_are_observed() {
-        assert!(is_game_access_violation(0xC0000005, 0x140001000, 0x140000000, 0x150000000));
-        assert!(!is_game_access_violation(0xC0000005, 0x160000000, 0x140000000, 0x150000000));
-        assert!(!is_game_access_violation(0x80000003, 0x140001000, 0x140000000, 0x150000000));
-        assert!(!is_game_access_violation(0xC0000005, 0x140001000, 0, 0));
+    fn only_tracked_fatal_exceptions_are_witnessed() {
+        assert!(is_tracked_fatal_exception(0xC0000005));
+        assert!(is_tracked_fatal_exception(0xC0000409));
+        assert!(is_tracked_fatal_exception(0xC00000FD));
+        assert!(!is_tracked_fatal_exception(0x80000003));
+        assert!(!is_tracked_fatal_exception(0xE06D7363));
+        assert!(!is_tracked_fatal_exception(0));
     }
 
     #[test]
     fn fixed_witness_record_never_allocates_or_overruns() {
-        let mut record = FixedExceptionLine { data: [0; 256], len: 0 };
+        let mut record = FixedExceptionLine { data: [0; 512], len: 0 };
         assert!(write!(&mut record, "code=0x{:08X} fault=0x{:X}", 0xC0000005u32, 0x1234u64).is_ok());
         assert_eq!(std::str::from_utf8(&record.data[..record.len]).unwrap(), "code=0xC0000005 fault=0x1234");
-        assert!(record.write_str(&"x".repeat(257)).is_err());
+        assert!(record.write_str(&"x".repeat(513)).is_err());
         assert!(record.len < record.data.len());
     }
 }

@@ -31,6 +31,13 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 $dll = Join-Path $stage "BLoader.dll"
 Copy-Item $target $dll -Force
 
+$loggerTarget = Join-Path $root "target\$Configuration\BLoaderCrashLogger.exe"
+if (-not (Test-Path $loggerTarget)) {
+    throw "BLoaderCrashLogger.exe not found: $loggerTarget"
+}
+$logger = Join-Path $stage "BLoaderCrashLogger.exe"
+Copy-Item $loggerTarget $logger -Force
+
 foreach ($file in @("README.md", "LICENSE", "CHANGELOG.md")) {
     $source = Join-Path $root $file
     if (Test-Path $source) {
@@ -40,6 +47,8 @@ foreach ($file in @("README.md", "LICENSE", "CHANGELOG.md")) {
 
 $dllHash = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLowerInvariant()
 "$dllHash  BLoader.dll" | Set-Content (Join-Path $stage "BLoader.dll.sha256") -Encoding utf8NoBOM
+$loggerHash = (Get-FileHash $logger -Algorithm SHA256).Hash.ToLowerInvariant()
+"$loggerHash  BLoaderCrashLogger.exe" | Set-Content (Join-Path $stage "BLoaderCrashLogger.exe.sha256") -Encoding utf8NoBOM
 
 $sourceCommit = if ($env:BLOADER_SOURCE_SHA) {
     $env:BLOADER_SOURCE_SHA
@@ -65,6 +74,10 @@ $manifest = [ordered]@{
         "BLoader.dll" = [ordered]@{
             size = (Get-Item $dll).Length
             sha256 = $dllHash
+        }
+        "BLoaderCrashLogger.exe" = [ordered]@{
+            size = (Get-Item $logger).Length
+            sha256 = $loggerHash
         }
     }
     console = [ordered]@{

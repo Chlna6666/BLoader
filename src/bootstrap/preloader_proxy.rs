@@ -298,6 +298,12 @@ fn module_by_name(name: &str) -> Option<HMODULE> {
     unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())).ok() }
 }
 
+/// Other consumers (external crash logger policy) need to know whether
+/// LeviLamina owns this process without duplicating the module lookup.
+pub(crate) fn is_module_present(name: &str) -> bool {
+    module_by_name(name).is_some()
+}
+
 fn canonical_or_original(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }

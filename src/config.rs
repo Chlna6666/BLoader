@@ -87,6 +87,12 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub enable_community_capes: bool,
 
+    /// Native crash capture (external debugger, first-chance witness and
+    /// in-process crash reports). Enabled by default; disable to turn the
+    /// capture subsystem off entirely.
+    #[serde(default = "default_true")]
+    pub enable_crash_capture: bool,
+
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
@@ -219,6 +225,7 @@ impl Default for Config {
             network_ignore_ports: default_ignore_ports(),
             enable_cosmetics: true,
             enable_community_capes: true,
+            enable_crash_capture: true,
             log_level: default_log_level(),
             log_archive_days: default_log_archive_days(),
             default_locale: default_locale(),

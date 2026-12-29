@@ -138,11 +138,18 @@ fn run_bootstrap_sequence(execution_mode: &'static str) -> bool {
         crate::bootstrap::xuser_bridge::publish_pending_logs();
     }
 
+    crate::platform::crash_report::set_capture_enabled(config.enable_crash_capture);
     crate::platform::crash_report::install();
     // Capture minimal first-chance evidence for game-owned access violations
     // before PreLoader installs the external crash filter. The observer never
     // intercepts exception dispatch, writes a dump or claims fault ownership.
-    crate::platform::crash_report::enable_passive_game_exception_observer();
+    if config.enable_crash_capture {
+        crate::platform::crash_report::enable_passive_game_exception_observer();
+    } else {
+        crate::platform::logging::write_bootstrap_marker(
+            "crash_report.witness.skipped reason=config-disabled",
+        );
+    }
 
     // LeviLamina owns its own async logger and exception/crash hooks.
     // Avoid process-wide OutputDebugString interception when delegating to

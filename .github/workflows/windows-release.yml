@@ -48,6 +48,9 @@ jobs:
       - name: Build release DLL
         run: cargo build --release --lib --target x86_64-pc-windows-msvc
 
+      - name: Build release crash logger
+        run: cargo build --release --manifest-path tools/bloader_crash_logger/Cargo.toml --target x86_64-pc-windows-msvc
+
       - name: Validate DLL and exports
         shell: pwsh
         run: |
@@ -117,6 +120,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path target\release -Force | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\BLoader.dll target\release\BLoader.dll -Force
+          Copy-Item tools\bloader_crash_logger\target\x86_64-pc-windows-msvc\release\BLoaderCrashLogger.exe target\release\BLoaderCrashLogger.exe -Force
           ./scripts/package-release.ps1
 
       - name: Upload DLL
@@ -126,7 +130,9 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/release/BLoader.dll
             target/x86_64-pc-windows-msvc/release/exports.txt
+            target/release/BLoaderCrashLogger.exe
             dist/BLoader-*/BLoader.dll.sha256
+            dist/BLoader-*/BLoaderCrashLogger.exe.sha256
             dist/BLoader-*/manifest.json
             README.md
             CHANGELOG.md

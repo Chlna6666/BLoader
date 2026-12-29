@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 0.2.131 (2026-12-30)
+
+- 修复 WinHTTP 异步 hooks 同时返回同步成功并投递回调的双重完成协议错误：排队回调时统一返回 FALSE + `ERROR_IO_PENDING`，消除 libHttpClient 在额外完成回调中访问已释放状态导致的 `0xC0000005`/`0xC0000409` 崩溃路径。
+- 重写外部崩溃捕获 `BLoaderCrashLogger.exe`：以调试器方式捕获任意 DLL/模组的 second-chance 异常并生成 minidump、无符号即可读的 `模块+偏移` 栈、文本与 JSON 报告；first-chance 致命异常记录轻量栈；补齐系统/环境/游戏版本/多用户/Wine 信息与路径用户段脱敏。
+- 崩溃报告增加模组归因（`fault_module`、`owner_type`、`suspect_mods`、`mod_stack_frame`）、文件名改为崩溃日志标识+时间戳；LeviLamina 已加载时跳过外部 logger；Wine 下不通过注册表拉起 BMCBL；Windows 下通过注册表 `Software\BMCBL\LauncherPath` 拉起 BMCBL 崩溃窗口。
+- 新增 `enable_crash_capture` 配置（默认开启，可完全关闭外部 logger、首次机会见证和进程内崩溃报告）；进程内 VEH 捕获范围扩展到 bloader.dll 与 `mods/` 下模组 DLL。
+- 发布流程与打包脚本纳入 `BLoaderCrashLogger.exe`；BMCBL 侧同步嵌入/部署该组件。
+
 ## 0.2.130 (2026-12-27)
 
 - 新增加载器统一网络库 `src/network/`：集中安装 WinHTTP 钩子并统一管理请求表、规则匹配、响应捕获、有界解码与改写/回放，内置功能通过 `Feature` 注册规则与处理器，不再各自安装网络钩子。
