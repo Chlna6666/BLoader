@@ -978,18 +978,9 @@ unsafe extern "system" fn on_send(
         logger(&format!(
             "LOCAL_ASSET_RESPONSE_READY method={method} status={status} bytes={body_bytes} content_length={declared_bytes} async={async_request} (game acceptance unverified)"
         ));
-        if async_request {
-            if !queue_replay_notice(h, AsyncNotice::SendComplete { context: ctx }) {
-                warn_log("local asset callback could not be dispatched; aborting synthetic response");
-                SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
-                return 0;
-            }
-            // A queued WinHTTP async operation is reported as FALSE with
-            // ERROR_IO_PENDING. Returning TRUE here as well delivered both a
-            // synchronous completion and a later callback for the same
-            // operation; libHttpClient then advanced/freed its request state
-            // before the extra callback arrived.
-            SetLastError(ERROR_IO_PENDING);
+        if async_request && !queue_replay_notice(h, AsyncNotice::SendComplete { context: ctx }) {
+            warn_log("local asset callback could not be dispatched; aborting synthetic response");
+            SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
             return 0;
         }
         return 1;
@@ -1055,13 +1046,9 @@ unsafe extern "system" fn on_send(
                 logger(&format!(
                     "request #{request_id}: LOCAL_CATALOG_SYNTHETIC item_uuid={known_id} status=200 bytes={byte_count} upstream_request=skipped async={async_request}"
                 ));
-                if async_request {
-                    if !queue_replay_notice(h, AsyncNotice::SendComplete { context: ctx }) {
-                        warn_log("local catalog callback could not be dispatched; aborting synthetic response");
-                        SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
-                        return 0;
-                    }
-                    SetLastError(ERROR_IO_PENDING);
+                if async_request && !queue_replay_notice(h, AsyncNotice::SendComplete { context: ctx }) {
+                    warn_log("local catalog callback could not be dispatched; aborting synthetic response");
+                    SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
                     return 0;
                 }
                 return 1;
@@ -1748,12 +1735,8 @@ unsafe extern "system" fn on_receive(h: H, reserved: H) -> B {
             .map(|r| (r.async_session, r.callback_context))
     };
     if let Some((async_req, context)) = synthetic {
-        if async_req {
-            if !queue_replay_notice(h, AsyncNotice::Headers { context }) {
-                SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
-                return 0;
-            }
-            SetLastError(ERROR_IO_PENDING);
+        if async_req && !queue_replay_notice(h, AsyncNotice::Headers { context }) {
+            SetLastError(8); // ERROR_NOT_ENOUGH_MEMORY
             return 0;
         }
         return 1;
@@ -1981,7 +1964,7 @@ unsafe extern "system" fn on_read(h: H, buffer: H, cap: u32, out: *mut u32) -> B
         })
     };
     if let Some((count, async_req, ctx, completion, dispatch)) = response {
-        if !async_req && !out.is_null() {
+        if !out.is_null() {
             *out = count;
         }
         if let Some((id, route, delivered)) = completion {
@@ -1998,9 +1981,6 @@ unsafe extern "system" fn on_read(h: H, buffer: H, cap: u32, out: *mut u32) -> B
             ));
         }
         if async_req {
-            if !out.is_null() {
-                *out = 0;
-            }
             let notice = AsyncNotice::Read {
                 context: ctx,
                 buffer: buffer as usize,
@@ -2016,12 +1996,6 @@ unsafe extern "system" fn on_read(h: H, buffer: H, cap: u32, out: *mut u32) -> B
                 SetLastError(8);
                 return 0;
             }
-            // Keep exactly one completion signal: the queued READ_COMPLETE
-            // callback below. Returning TRUE here as well made libHttpClient
-            // treat the read as synchronously complete and then deliver a
-            // second completion for the same request state.
-            SetLastError(ERROR_IO_PENDING);
-            return 0;
         }
         return 1;
     }
@@ -2046,13 +2020,10 @@ unsafe extern "system" fn on_available(h: H, out: *mut u32) -> B {
         })
     };
     if let Some((count, async_req, ctx, dispatch)) = replay {
-        if !async_req && !out.is_null() {
+        if !out.is_null() {
             *out = count;
         }
         if async_req {
-            if !out.is_null() {
-                *out = 0;
-            }
             let notice = AsyncNotice::Available { context: ctx, len: count };
             let queued = if let Some(sender) = dispatch {
                 sender.send(notice).is_ok()
@@ -2064,8 +2035,6 @@ unsafe extern "system" fn on_available(h: H, out: *mut u32) -> B {
                 SetLastError(8);
                 return 0;
             }
-            SetLastError(ERROR_IO_PENDING);
-            return 0;
         }
         return 1;
     }

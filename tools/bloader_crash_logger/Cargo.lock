@@ -19,7 +19,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "bloader_crash_logger"
-version = "0.2.133"
+version = "0.2.134"
 dependencies = [
  "chrono",
  "windows",

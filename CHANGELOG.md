@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.134 (2026-12-30)
+
+- 恢复 WinHTTP 异步 hooks 在成功排队回调后返回 `TRUE` 的语义：`libHttpClient` 不把 `FALSE + ERROR_IO_PENDING` 当作已接受，导致衣柜/披风响应体读取中止，自定义披风与原版披风失效；不再改动 WinHTTP 返回值。
+
 ## 0.2.133 (2026-12-30)
 
 - 外部崩溃捕获 `BLoaderCrashLogger.exe` 以 `CREATE_NO_WINDOW` 启动，避免从无控制台的游戏进程启动时弹出控制台窗口。
@@ -11,7 +15,6 @@
 
 ## 0.2.131 (2026-12-30)
 
-- 修复 WinHTTP 异步 hooks 同时返回同步成功并投递回调的双重完成协议错误：排队回调时统一返回 FALSE + `ERROR_IO_PENDING`，消除 libHttpClient 在额外完成回调中访问已释放状态导致的 `0xC0000005`/`0xC0000409` 崩溃路径。
 - 重写外部崩溃捕获 `BLoaderCrashLogger.exe`：以调试器方式捕获任意 DLL/模组的 second-chance 异常并生成 minidump、无符号即可读的 `模块+偏移` 栈、文本与 JSON 报告；first-chance 致命异常记录轻量栈；补齐系统/环境/游戏版本/多用户/Wine 信息与路径用户段脱敏。
 - 崩溃报告增加模组归因（`fault_module`、`owner_type`、`suspect_mods`、`mod_stack_frame`）、文件名改为崩溃日志标识+时间戳；LeviLamina 已加载时跳过外部 logger；Wine 下不通过注册表拉起 BMCBL；Windows 下通过注册表 `Software\BMCBL\LauncherPath` 拉起 BMCBL 崩溃窗口。
 - 新增 `enable_crash_capture` 配置（默认开启，可完全关闭外部 logger、首次机会见证和进程内崩溃报告）；进程内 VEH 捕获范围扩展到 bloader.dll 与 `mods/` 下模组 DLL。
