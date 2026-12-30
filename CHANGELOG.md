@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.135 (2026-12-30)
+
+- 修复本地合成 WinHTTP 请求（虚拟披风/资源）关闭时崩溃：合成请求未调用真实 `WinHttpSendRequest`，`WinHttpCloseHandle` 发出 `HANDLE_CLOSING` 时上下文为 0，`libHttpClient` 回调解引用空 `dwContext` 触发 `0xC0000005`。转发该通知时回退到记录的游戏回调上下文。
+
 ## 0.2.134 (2026-12-30)
 
 - 恢复 WinHTTP 异步 hooks 在成功排队回调后返回 `TRUE` 的语义：`libHttpClient` 不把 `FALSE + ERROR_IO_PENDING` 当作已接受，导致衣柜/披风响应体读取中止，自定义披风与原版披风失效；不再改动 WinHTTP 返回值。

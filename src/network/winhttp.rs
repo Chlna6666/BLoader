@@ -1706,7 +1706,21 @@ unsafe extern "system" fn status_bridge(h: H, context: usize, status: u32, info:
     if prefetch_owns && !matches!(status, STATUS_HANDLE_CLOSING) {
         return;
     }
-    notify_game(h, context, status, info, len);
+    // Synthetic handles never call the real WinHttpSendRequest, so WinHTTP
+    // has no operation context to report when WinHttpCloseHandle emits
+    // HANDLE_CLOSING. libHttpClient dereferences dwContext on every status
+    // notification, so reuse the context recorded from its SendRequest call.
+    let notify_context = if context != 0 {
+        context
+    } else {
+        tables()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .get(&state_key(h))
+            .map_or(0, |r| r.callback_context)
+    };
+    notify_game(h, notify_context, status, info, len);
     if status == STATUS_HANDLE_CLOSING {
         let mut state = tables().lock().unwrap_or_else(|e| e.into_inner());
         state.requests.remove(&state_key(h));
