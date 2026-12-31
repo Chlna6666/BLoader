@@ -2,7 +2,7 @@
 //! files or global registration. BLoader 移植扩展：
 //! - 支持多扫描根（mods/Cosmetics/capes 与游戏 com.mojang/capes 等）
 //! - 每个根同时接受 ZIP 包与解包文件夹包（文件夹结构 = ZIP 内容平铺）
-use image::{ImageFormat, Rgba, RgbaImage, imageops};
+use image::{ImageFormat, Rgba, RgbaImage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,8 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zip::ZipArchive;
+
+use super::cape_thumbnail::CapeThumbnailer;
 #[cfg(test)]
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -173,8 +175,15 @@ pub struct Registry {
     pub generated_persona_payloads: usize,
 }
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
-pub fn initialize(roots: &[PathBuf], locale: &str) -> &'static Registry {
-    REGISTRY.get_or_init(|| Registry::scan(roots, locale))
+pub fn initialize(
+    roots: &[PathBuf],
+    locale: &str,
+    thumbnailer: Option<&CapeThumbnailer>,
+) -> &'static Registry {
+    REGISTRY.get_or_init(|| match thumbnailer {
+        Some(thumbnailer) => Registry::scan_with_thumbnail(roots, locale, Some(thumbnailer)),
+        None => Registry::scan(roots, locale),
+    })
 }
 pub fn count() -> usize {
     REGISTRY.get().map_or(0, |r| r.items.len())
@@ -305,47 +314,16 @@ fn persona_texture_png(
         .map_err(|e| format!("Persona compatibility PNG encode failed: {e}"))?;
     Ok((output.into_inner(), true, (64, 32)))
 }
-fn fill_thumb_rect(canvas: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, color: Rgba<u8>) {
-    for y in y0..y1 {
-        for x in x0..x1 {
-            canvas.put_pixel(x, y, color);
-        }
-    }
+fn default_thumbnailer() -> &'static CapeThumbnailer {
+    static FALLBACK: OnceLock<CapeThumbnailer> = OnceLock::new();
+    FALLBACK.get_or_init(CapeThumbnailer::neutral_fallback)
 }
+
+/// Render a vanilla-style dummy preview for tests that do not have a game
+/// `dummy.png` handle.
+#[cfg(test)]
 fn make_thumbnail(image: &RgbaImage) -> Result<Vec<u8>, String> {
-    let (w, h) = image.dimensions();
-    // The Minecraft cape texture is a UV sheet, not a square marketplace
-    // thumbnail. For 64x32 textures the OUTER back is x=1..11,y=1..17.
-    let face = if w % 64 == 0 && h % 32 == 0 && w / 64 == h / 32 {
-        let scale = w / 64;
-        imageops::crop_imm(image, scale, scale, 10 * scale, 16 * scale).to_image()
-    } else {
-        image.clone()
-    };
-    // Preview the cape on the *back* of a neutral mannequin, not a flat
-    // texture tile. For vanilla geometry.cape with a 180 degree cape-bone
-    // rotation, the outer face is UV x=1..11; x=12..22 is the lining.
-    // The original texture is never mirrored, and scale is derived at runtime.
-    let resized = imageops::resize(&face, 34, 43, imageops::FilterType::Nearest);
-    let mut canvas = RgbaImage::from_pixel(64, 64, Rgba([40, 43, 48, 255]));
-    // Mannequin: neck/head, shoulders, arms and feet remain visible behind
-    // the cape. Do not embed copyrighted game textures or a fake 'front'.
-    fill_thumb_rect(&mut canvas, 25, 2, 39, 17, Rgba([129, 137, 145, 255]));
-    fill_thumb_rect(&mut canvas, 25, 2, 39, 5, Rgba([157, 164, 171, 255]));
-    fill_thumb_rect(&mut canvas, 10, 17, 54, 37, Rgba([93, 104, 113, 255]));
-    fill_thumb_rect(&mut canvas, 7, 23, 15, 46, Rgba([119, 127, 134, 255]));
-    fill_thumb_rect(&mut canvas, 49, 23, 57, 46, Rgba([119, 127, 134, 255]));
-    fill_thumb_rect(&mut canvas, 19, 54, 29, 62, Rgba([80, 88, 96, 255]));
-    fill_thumb_rect(&mut canvas, 35, 54, 45, 62, Rgba([80, 88, 96, 255]));
-    // Small directional shadow and trim suggest depth, while cape front
-    // pattern remains completely determined by the actual outer-back UV.
-    fill_thumb_rect(&mut canvas, 13, 18, 50, 61, Rgba([29, 32, 38, 255]));
-    imageops::overlay(&mut canvas, &resized, 15, 17);
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut out, ImageFormat::Png)
-        .map_err(|e| format!("thumbnail encode failed: {e}"))?;
-    Ok(out.into_inner())
+    default_thumbnailer().render_png(image)
 }
 fn uuid_from(seed: &[u8], kind: &str) -> String {
     let mut sha = Sha256::new();
@@ -879,6 +857,16 @@ fn pack_file(
 }
 impl Registry {
     pub fn scan(roots: &[PathBuf], locale: &str) -> Self {
+        Self::scan_with_thumbnail(roots, locale, None)
+    }
+
+    pub fn scan_with_thumbnail(
+        roots: &[PathBuf],
+        locale: &str,
+        thumbnailer: Option<&CapeThumbnailer>,
+    ) -> Self {
+        let fallback = default_thumbnailer();
+        let thumbnailer = thumbnailer.unwrap_or(fallback);
         let mut reg = Self::default();
         let mut item_ids = HashSet::new();
         let mut asset_ids = HashSet::new();
@@ -946,7 +934,7 @@ impl Registry {
                     continue;
                 }
                 reg.discovered_packs += 1;
-                let result = Self::read_pack(&path, is_dir, locale);
+                let result = Self::read_pack(&path, is_dir, locale, thumbnailer);
                 match result {
                     Ok((name, pack_icon, entries)) => {
                         let items = entries.len();
@@ -1027,6 +1015,7 @@ impl Registry {
         path: &Path,
         is_dir: bool,
         locale: &str,
+        thumbnailer: &CapeThumbnailer,
     ) -> Result<(String, Option<Vec<u8>>, Vec<PreparedCape>), String> {
         let files = if is_dir {
             PackFiles::from_dir(path)?
@@ -1121,6 +1110,7 @@ impl Registry {
                 version,
                 cape.rarity.as_deref(),
                 cape.start_date.as_deref(),
+                thumbnailer,
             )?;
             for (resource, _) in &prepared.assets {
                 if !resources.insert(resource.clone()) {
@@ -1132,6 +1122,7 @@ impl Registry {
         Ok((pack.name, pack_icon, entries))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_cape(
         item_id: String,
         name: String,
@@ -1143,6 +1134,7 @@ impl Registry {
         version: [u32; 3],
         rarity: Option<&str>,
         start_date: Option<&str>,
+        thumbnailer: &CapeThumbnailer,
     ) -> Result<PreparedCape, String> {
         if !name_ok(&name) || !name_ok(author) {
             return Err("invalid cape name or author".into());
@@ -1162,19 +1154,18 @@ impl Registry {
                 ));
             }
         }
-        // Prefer the author-provided icon for the catalog thumbnail; fall back
-        // to the synthesized mannequin preview. A Persona-only import can have
-        // no separate cape.png. Keep every locally generated offer image URL
-        // resolvable instead of emitting Cosmos-incompatible empty thumbnail URLs.
-        let thumbnail = match icon {
-            Some(bytes) => {
-                // Reject broken icons instead of serving a blank catalog image.
-                validate_png(&bytes)?;
-                Some(bytes)
-            }
-            None => match decoded.as_ref() {
-                Some(image) => Some(make_thumbnail(image)?),
-                None => Some(make_thumbnail(&RgbaImage::from_pixel(
+        // Match the vanilla wardrobe card: render the cape on the local
+        // game's dummy skin instead of preferring flat author icons. Keep
+        // validating `icon` so malformed packages still fail; it is only
+        // used as a fallback for Persona-only entries with no cape texture.
+        if let Some(bytes) = &icon {
+            validate_png(bytes)?;
+        }
+        let thumbnail = match decoded.as_ref() {
+            Some(image) => Some(thumbnailer.render_png(image)?),
+            None => match icon {
+                Some(bytes) => Some(bytes),
+                None => Some(thumbnailer.render_png(&RgbaImage::from_pixel(
                     64,
                     32,
                     Rgba([76, 88, 105, 255]),
@@ -1524,6 +1515,7 @@ mod tests {
             [1, 0, 0],
             None,
             None,
+            default_thumbnailer(),
         )
         .unwrap();
         assert_eq!(cape.dimensions, Some((1280, 640)));
@@ -1551,10 +1543,10 @@ mod tests {
             .find(|(path, _)| path.starts_with("/thumbnails/"))
             .unwrap();
         let preview = validate_png(&thumb.1.data).unwrap();
-        assert_eq!(preview.dimensions(), (64, 64));
-        assert_eq!(preview.get_pixel(31, 33), &Rgba([220, 30, 40, 255]));
+        assert_eq!(preview.dimensions(), (256, 256));
+        assert_eq!(preview.get_pixel(124, 132), &Rgba([220, 30, 40, 255]));
         assert_ne!(
-            preview.get_pixel(31, 8),
+            preview.get_pixel(124, 32),
             &Rgba([220, 30, 40, 255]),
             "neutral mannequin head stays above the back cape"
         );
@@ -1624,8 +1616,8 @@ mod tests {
             }
         }
         let preview = validate_png(&make_thumbnail(&image).unwrap()).unwrap();
-        assert_eq!(preview.get_pixel(31, 33), &Rgba([0, 255, 0, 255]));
-        assert_ne!(preview.get_pixel(31, 33), &Rgba([255, 30, 20, 255]));
+        assert_eq!(preview.get_pixel(124, 132), &Rgba([0, 255, 0, 255]));
+        assert_ne!(preview.get_pixel(124, 132), &Rgba([255, 30, 20, 255]));
     }
     #[test]
     fn one_zip_is_one_cape_without_catalog_files() {
@@ -1657,8 +1649,8 @@ mod tests {
             .find(|a| a.kind == AssetType::Png)
             .unwrap();
         let preview = validate_png(&img.data).unwrap();
-        assert_eq!(preview.dimensions(), (64, 64));
-        assert_eq!(preview.get_pixel(32, 32), &Rgba([220, 30, 30, 255]));
+        assert_eq!(preview.dimensions(), (256, 256));
+        assert_eq!(preview.get_pixel(128, 128), &Rgba([220, 30, 30, 255]));
         let native = &reg.assets.get(path).unwrap().data;
         let mut outer = ZipArchive::new(Cursor::new(native)).unwrap();
         let mut pack = Vec::new();
@@ -2122,6 +2114,7 @@ mod tests {
                 [1, 0, 0],
                 None,
                 None,
+                default_thumbnailer(),
             )
             .unwrap()
         };
@@ -2176,6 +2169,7 @@ mod tests {
                 [1, 0, 0],
                 None,
                 None,
+                default_thumbnailer(),
             )
             .unwrap()
         };

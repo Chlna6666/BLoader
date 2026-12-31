@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.136 (2026-12-31)
+
+- 披风缩略图改为参考启动器皮肤预览与原版更衣室卡片：读取本地游戏 `data/skin_packs/vanilla/dummy.png` 的面覆盖并归一到原版卡片人偶面板明暗，用标准人形/披风 3D 方块几何与披风挂点做 512×512 软件光栅化并 2×2 下采样为 256×256 透明底 PNG；带贴图的本地与社区披风不再优先显示扁平作者 `icon`，`icon` 仅保留给无贴图 Persona-only 条目。
+
 ## 0.2.135 (2026-12-30)
 
 - 修复本地合成 WinHTTP 请求（虚拟披风/资源）关闭时崩溃：合成请求未调用真实 `WinHttpSendRequest`，`WinHttpCloseHandle` 发出 `HANDLE_CLOSING` 时上下文为 0，`libHttpClient` 回调解引用空 `dwContext` 触发 `0xC0000005`。转发该通知时回退到记录的游戏回调上下文。

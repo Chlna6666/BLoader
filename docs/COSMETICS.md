@@ -194,9 +194,9 @@ MyCapes/
 因为商品 `creatorName` 是单个字符串。支持单作者简写
 `"metadata": {"author": "Artist"}`。
 
-`cape.json` 条目还可选 `icon`（自定义缩略图）、`persona_zip`
-（原生资源直通）、`item_uuid`（固定商品 UUID）、`rarity`、
-`start_date`。仅使用 Persona 资源时可省略 `texture`。
+`cape.json` 条目还可选 `icon`（自定义缩略图，仅无贴图的 Persona-only
+条目回退使用）、`persona_zip`（原生资源直通）、`item_uuid`（固定商品
+UUID）、`rarity`、`start_date`。仅使用 Persona 资源时可省略 `texture`。
 路径相对包根，合集每包 1..64 件披风，失败时整包拒绝。
 
 **包图标规范：** 可选的 `pack_icon.png` 固定放在包根（ZIP 根目录或
@@ -207,7 +207,8 @@ MyCapes/
 缺少 `pack_icon.png` 时不影响任何披风的正常展示。
 包图标作为可选的包级资源参与解析、校验与内容寻址注册；
 当前更衣室直接展示每件披风，不会为该文件生成无法装备的包卡片。
-单件披风仍优先使用 `capes[].icon`，否则使用由贴图生成的缩略图。
+单件披风带贴图时统一使用原版样式渲染缩略图；`capes[].icon` 仅作为
+无贴图 Persona-only 条目的回退缩略图。
 
 ### 5.2 作者解析顺序
 
@@ -313,8 +314,13 @@ CFB8 兼容，单元测试含 OpenSSL 参考向量）。
 **纹理规范化（`cosmetics_cape_texture=canonical`，默认）**：任意 64×32 整数倍
 源图按 alpha 加权块平均降采样到 64×32（逐纹素独立，杜绝外层面/内衬/边缘 UV 渗色），
 palette PNG 先转 RGBA8；64×32 RGBA8 输入保持字节不变。`original` 模式仅做 RGBA
-归一化、保留原分辨率（实验直通，见 §10 限制）。缩略图取外背面 UV（x=1..11,
-y=1..17 ×scale）最近邻缩放后合成 64×64 人体模型画布，或使用作者 `icon`。
+归一化、保留原分辨率（实验直通，见 §10 限制）。缩略图参考启动器皮肤预览
+与原版更衣室卡片：读取本地游戏 `data/skin_packs/vanilla/dummy.png`（找不到时
+回退中性灰色 64×64 皮肤），保留其面覆盖并把人偶面板明暗归一到原版卡片的
+1 纹素亮边/平面内芯/侧面暗部样式；按标准人形六方块与 `geometry.cape` 的 UV、
+披风挂点做软件 3D 透视光栅化，512×512 渲染后 2×2 盒式下采样为 256×256 透明底
+PNG。带贴图的披风始终优先生成该原版样式缩略图，作者 `icon` 仅用于无贴图
+Persona-only 条目。
 
 ## 8. 虚拟资源服务
 
@@ -338,7 +344,7 @@ y=1..17 ×scale）最近邻缩放后合成 64×64 人体模型画布，或使用
 StoreRow 或二级页面；所有条目可直接选中、查看原有作者/品质并装备。
 本地披风优先于同 ID 的社区商品。已拥有的官方内容和权益字段不变。
 根级 `pack_icon.png` 仍按规范校验并作为包级资源登记，但不显示为独立商品，
-也不代替单件披风的 `capes[].icon` 或由披风贴图生成的缩略图。
+也不代替由披风贴图生成的原版样式缩略图或 Persona-only 条目的 `capes[].icon`。
 标题从 BLoader 内嵌语言资源按 `config.json` 的 `default_locale` 翻译，
 分别使用 `cosmetics.capes.section.official_catalog`、
 `cosmetics.capes.section.community` 和 `cosmetics.capes.section.local`；

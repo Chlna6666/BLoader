@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "bloader_crash_logger"
-version = "0.2.135"
+version = "0.2.136"
 edition = "2024"
 
 [[bin]]

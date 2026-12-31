@@ -13,6 +13,7 @@
 //! - 高像素披风纹理固定规范到 64x32，避免玩家披风不显示、鞘翅正常。
 pub mod cape_roots;
 pub mod cape_sections;
+mod cape_thumbnail;
 mod community_capes;
 pub mod local_capes;
 pub mod overlay;
@@ -76,6 +77,7 @@ struct CosmeticsFeature {
     locale: String,
     cape_roots: Vec<PathBuf>,
     community_enabled: bool,
+    thumbnailer: Option<Arc<cape_thumbnail::CapeThumbnailer>>,
 }
 
 impl Feature for CosmeticsFeature {
@@ -113,7 +115,11 @@ impl Feature for CosmeticsFeature {
         overlay::overlay(base, rule, request, body)
     }
     fn prepare(&self) {
-        let registry = local_capes::initialize(&self.cape_roots, &self.locale);
+        let registry = local_capes::initialize(
+            &self.cape_roots,
+            &self.locale,
+            self.thumbnailer.as_deref(),
+        );
         let logger = |message: &str| logging::scoped_debug_message("cosmetics", message);
         let info_log = |message: &str| logging::scoped_info_message("cosmetics", message);
         let warn_log = |message: &str| logging::scoped_warn_message("cosmetics", message);
@@ -148,6 +154,14 @@ impl Feature for CosmeticsFeature {
                 logger(&format!("local_capes: {diagnostic}"));
             }
         }
+        logger(&format!(
+            "cape thumbnail renderer={}",
+            if self.thumbnailer.is_some() {
+                "vanilla_dummy"
+            } else {
+                "neutral_fallback"
+            }
+        ));
         info_log(&format!(
             "cape scan discovered={} loaded={} failed={} items={} candidate_roots={} existing_cape_roots={}",
             registry.discovered_packs,
@@ -193,6 +207,7 @@ impl Feature for CosmeticsFeature {
                 .join("community-capes"),
             self.locale.clone(),
             self.community_enabled,
+            self.thumbnailer.clone(),
         );
     }
     fn local_item_count(&self) -> usize {
@@ -206,10 +221,12 @@ pub fn feature(config: &Config, game_dir: &Path) -> Arc<dyn Feature> {
     CREATED.store(true, Ordering::SeqCst);
     ENABLED.store(config.enable_cosmetics, Ordering::SeqCst);
     let roots = cape_roots::resolve_roots(config, game_dir);
+    let thumbnailer = cape_thumbnail::load_for_game(config, game_dir).map(Arc::new);
     Arc::new(CosmeticsFeature {
         locale: config.default_locale.clone(),
         cape_roots: roots,
         community_enabled: config.enable_community_capes,
+        thumbnailer,
     })
 }
 

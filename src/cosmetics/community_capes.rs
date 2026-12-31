@@ -1,6 +1,7 @@
 //! Asynchronous, bounded community cape distribution from the BMCBL CDN.
 //! Network requests never run in a game WinHTTP callback or the loader's OEP path.
 //! Only HTTPS, the fixed CDN host, and content-addressed /pkgs/ URLs are accepted.
+use super::cape_thumbnail::CapeThumbnailer;
 use super::local_capes::{AssetType, Registry};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
@@ -27,6 +28,7 @@ const DOWNLOAD_WORKERS: usize = 2;
 struct Runtime {
     cache: PathBuf,
     locale: String,
+    thumbnailer: Option<Arc<CapeThumbnailer>>,
 }
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static REGISTRY: OnceLock<RwLock<Arc<Registry>>> = OnceLock::new();
@@ -41,13 +43,26 @@ fn state() -> &'static RwLock<Arc<Registry>> {
 
 /// Load all cached Persona resources before the game's network hooks are
 /// exposed. No CDN request is made on the game startup/callback thread.
-pub fn preload(cache: PathBuf, locale: String, enabled: bool) {
-    let _ = RUNTIME.set(Runtime { cache, locale });
+pub fn preload(
+    cache: PathBuf,
+    locale: String,
+    enabled: bool,
+    thumbnailer: Option<Arc<CapeThumbnailer>>,
+) {
+    let _ = RUNTIME.set(Runtime {
+        cache,
+        locale,
+        thumbnailer,
+    });
     ENABLED.store(enabled, Ordering::Release);
     if enabled {
         if let Some(runtime) = RUNTIME.get() {
             if runtime.cache.join("capes").is_dir() {
-                publish(&runtime.cache, &runtime.locale);
+                publish(
+                    &runtime.cache,
+                    &runtime.locale,
+                    runtime.thumbnailer.as_deref(),
+                );
             }
         }
     }
@@ -86,8 +101,8 @@ pub fn asset(path: &str) -> Option<(Vec<u8>, AssetType)> {
     Some((bytes.to_vec(), kind))
 }
 
-fn publish(cache: &Path, locale: &str) {
-    let registry = Registry::scan(&[cache.to_path_buf()], locale);
+fn publish(cache: &Path, locale: &str, thumbnailer: Option<&CapeThumbnailer>) {
+    let registry = Registry::scan_with_thumbnail(&[cache.to_path_buf()], locale, thumbnailer);
     let packs = registry.accepted;
     let rejected = registry.rejected;
     let items = registry.item_count();
@@ -112,7 +127,11 @@ fn refresh_in_background() {
                     match synchronize(&runtime.cache) {
                         Ok(changed) => {
                             if changed && ENABLED.load(Ordering::Acquire) {
-                                publish(&runtime.cache, &runtime.locale);
+                                publish(
+                                    &runtime.cache,
+                                    &runtime.locale,
+                                    runtime.thumbnailer.as_deref(),
+                                );
                             }
                         }
                         Err(error) => crate::platform::logging::scoped_warn_message(
