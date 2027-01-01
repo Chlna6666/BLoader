@@ -200,7 +200,7 @@ ARM64 发布包仍是实验性的，不代表游戏或 Mod 已经通过实机验
 python -m pip install -r scripts/requirements-release.txt
 .\scripts\package-release.ps1 -Architecture x64 -OutputDirectory dist
 .\scripts\package-release.ps1 -Architecture arm64 -OutputDirectory dist
-python scripts/package-release.py verify --directory dist --tag v0.2.137
+python scripts/package-release.py verify --directory dist --tag v0.2.138
 ```
 
 最后一条命令的 tag 应与当前 Cargo.toml 版本一致。输出目录已有同名文件时，打包会拒绝覆盖。

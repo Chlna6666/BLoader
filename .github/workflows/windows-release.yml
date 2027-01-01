@@ -110,8 +110,8 @@ jobs:
         env:
           BLOADER_SOURCE_SHA: ${{ github.sha }}
         run: |
-          $packageArgs = @('-Architecture','${{ matrix.arch }}','-OutputDirectory','dist')
-          if ($env:GITHUB_REF -like 'refs/tags/*') { $packageArgs += @('-Tag', $env:GITHUB_REF_NAME) }
+          $packageArgs = @{ Architecture = '${{ matrix.arch }}'; OutputDirectory = 'dist' }
+          if ($env:GITHUB_REF -like 'refs/tags/*') { $packageArgs.Tag = $env:GITHUB_REF_NAME }
           ./scripts/package-release.ps1 @packageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
