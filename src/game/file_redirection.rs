@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use windows::Win32::Foundation::{GetLastError, HANDLE, SetLastError};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
@@ -250,7 +250,7 @@ pub fn install(config: &Config, game_dir: &Path) -> bool {
         return false;
     }
 
-    if let Err(error) = unsafe { MinHook::enable_all_hooks() } {
+    if let Err(error) = unsafe { Hook::enable_all_hooks() } {
         HOOK_INSTALLED.store(false, Ordering::SeqCst);
         logging::warn_message(&format!(
             "[file-redirection] failed to enable hooks: {error:?}"
@@ -381,11 +381,7 @@ impl RedirectionState {
             input_namespace
         };
         let suffix = requested.get(rule.source.len()..)?;
-        let path = if suffix.is_empty() {
-            apply_windows_namespace(namespace, &rule.target)
-        } else {
-            apply_windows_namespace(namespace, &format!("{}{suffix}", rule.target))
-        };
+        let path = apply_windows_namespace(namespace, &rule.target, suffix);
         Some(MappedRedirect {
             path,
             auto_create_parent: rule.existing_pack_manifest.is_none(),
@@ -544,7 +540,7 @@ fn default_redirection_root(config: &Config, game_dir: &Path) -> Option<String> 
         ))
     } else {
         let (namespace, path) = resolve_configured_path(game_dir, configured)?;
-        Some(apply_windows_namespace(namespace, &path))
+        Some(apply_windows_namespace(namespace, &path, ""))
     }
 }
 
@@ -676,24 +672,31 @@ fn simple_absolute(path: &str) -> bool {
         .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-fn apply_windows_namespace(namespace: WindowsNamespace, path: &str) -> String {
-    match namespace {
-        WindowsNamespace::None => path.to_string(),
-        WindowsNamespace::Extended => {
-            if path.starts_with(r"\\") {
-                format!(r"\\?\UNC\{}", path.trim_start_matches('\\'))
-            } else {
-                format!(r"\\?\{path}")
-            }
-        }
-        WindowsNamespace::Nt => {
-            if path.starts_with(r"\\") {
-                format!(r"\??\UNC\{}", path.trim_start_matches('\\'))
-            } else {
-                format!(r"\??\{path}")
-            }
-        }
-    }
+// Join a normalized target and its original suffix exactly once. The UNC
+// decision and trimming are on their concatenation, just as before.
+fn apply_windows_namespace(namespace: WindowsNamespace, path: &str, suffix: &str) -> String {
+    let unc = path.starts_with(r"\\")
+        || (path == r"\" && suffix.starts_with('\\'))
+        || (path.is_empty() && suffix.starts_with(r"\\"));
+    let prefix = match (namespace, unc) {
+        (WindowsNamespace::None, _) => "",
+        (WindowsNamespace::Extended, true) => r"\\?\UNC\",
+        (WindowsNamespace::Extended, false) => r"\\?\",
+        (WindowsNamespace::Nt, true) => r"\??\UNC\",
+        (WindowsNamespace::Nt, false) => r"\??\",
+    };
+    let (path, suffix) = if namespace != WindowsNamespace::None && unc {
+        let path = path.trim_start_matches('\\');
+        let suffix = if path.is_empty() { suffix.trim_start_matches('\\') } else { suffix };
+        (path, suffix)
+    } else {
+        (path, suffix)
+    };
+    let mut output = String::with_capacity(prefix.len() + path.len() + suffix.len());
+    output.push_str(prefix);
+    output.push_str(path);
+    output.push_str(suffix);
+    output
 }
 
 fn is_absolute_windows_path(path: &str) -> bool {
@@ -713,9 +716,10 @@ fn is_root_or_drive_relative(path: &str) -> bool {
 }
 
 fn canonicalize_lexical_windows_path(path: &str) -> String {
-    let path = path.trim().replace('/', "\\");
+    let path = path.trim();
+    let path = if path.contains('/') { Cow::Owned(path.replace('/', "\\")) } else { Cow::Borrowed(path) };
     if path.is_empty() {
-        return path;
+        return path.into_owned();
     }
 
     if let Some(rest) = path.strip_prefix(r"\\") {
@@ -760,9 +764,13 @@ fn canonicalize_lexical_windows_path(path: &str) -> String {
                 _ => stack.push(component),
             }
         }
-        let mut output = format!(r"{drive}\");
-        if !stack.is_empty() {
-            output.push_str(&stack.join(r"\"));
+        let size = 3 + stack.iter().map(|part| part.len()).sum::<usize>() + stack.len().saturating_sub(1);
+        let mut output = String::with_capacity(size);
+        output.push_str(drive);
+        output.push('\\');
+        for (index, component) in stack.into_iter().enumerate() {
+            if index != 0 { output.push('\\'); }
+            output.push_str(component);
         }
         return output;
     }
@@ -890,7 +898,7 @@ unsafe fn hook_export_from_modules(
             continue;
         };
 
-        match MinHook::create_hook(proc as *mut c_void, detour) {
+        match Hook::create_hook(proc as *mut c_void, detour) {
             Ok(trampoline) => {
                 original.store(trampoline as usize, Ordering::Release);
                 logging::scoped_debug_message(
@@ -1681,6 +1689,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn namespace_join_keeps_exact_unc_prefix_and_suffix() {
+        use WindowsNamespace::{Extended, None, Nt};
+        let targets = [r"C:\", r"D:\Games\数据", r"\\server\share", r"\\", r"\", ""];
+        let suffixes = [r"\folder\文件", r"\\server\share", r"\", "", "x"];
+        for namespace in [None, Extended, Nt] {
+            for target in targets {
+                for suffix in suffixes {
+                    let joined = format!("{target}{suffix}");
+                    let expected = match namespace {
+                        None => joined,
+                        Extended if joined.starts_with(r"\\") => {
+                            format!(r"\\?\UNC\{}", joined.trim_start_matches('\\'))
+                        }
+                        Extended => format!(r"\\?\{joined}"),
+                        Nt if joined.starts_with(r"\\") => {
+                            format!(r"\??\UNC\{}", joined.trim_start_matches('\\'))
+                        }
+                        Nt => format!(r"\??\{joined}"),
+                    };
+                    assert_eq!(apply_windows_namespace(namespace, target, suffix), expected);
+                }
+            }
+        }
+    }
     #[test]
     fn audit_destination_tracks_isolation_without_creating_directories() {
         let game = Path::new(r"C:\BLoader-preflight-fixture");

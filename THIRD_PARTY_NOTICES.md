@@ -32,6 +32,8 @@ BLoader uses the Rust `minhook` crate and the native MinHook library to intercep
 
 Without an authenticated process-scoped session, no MinHook API is invoked and no XGameRuntime function is modified.
 
+ARM64 compile targets use the MinHook-compatible `minhook-detours-sys` bindings (BSD 2-Clause) and their native MinHook Detours / SlimDetours implementation instead of x64 MinHook. See https://github.com/cristeigabriela/minhook-detours-sys and the included upstream license notices. Native ARM64 execution is not validated.
+
 ## Chlna6666/Cosmetics (built-in cosmetics module)
 
 The built-in cape module `src/cosmetics/` (BLoader 0.2.91+) is a port of the

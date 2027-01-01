@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -174,21 +175,42 @@ fn active_scopes() -> &'static Mutex<Vec<ActiveScope>> {
 }
 
 pub fn default_aliases(id: &str, name: &str, dll_path: &Path, extra: &[String]) -> Vec<String> {
-    let mut aliases = Vec::new();
-    for value in [
+    let values = [
         Some(id),
         Some(name),
         dll_path.file_stem().and_then(|value| value.to_str()),
     ]
     .into_iter()
     .flatten()
-    .chain(extra.iter().map(String::as_str))
-    {
+    .chain(extra.iter().map(String::as_str));
+
+    if extra.len() >= 96 {
+        // Only construct the hash index after accumulating enough distinct
+        // aliases; long manifests with repeated aliases use the simple scan.
+        let key = |value: &str| -> String { value.to_ascii_lowercase() };
+        let mut aliases: Vec<&str> = Vec::new();
+        let mut seen: Option<HashSet<String>> = None;
+        for value in values.map(str::trim).filter(|value| !value.is_empty()) {
+            let duplicate = if let Some(index) = &mut seen {
+                !index.insert(key(value))
+            } else {
+                aliases.iter().any(|existing| existing.eq_ignore_ascii_case(value))
+            };
+            if !duplicate {
+                aliases.push(value);
+                if aliases.len() == 64 {
+                    seen = Some(aliases.iter().map(|value| key(value)).collect());
+                }
+            }
+        }
+        return aliases.into_iter().map(str::to_owned).collect();
+    }
+
+    let mut aliases = Vec::new();
+    for value in values {
         let normalized = value.trim();
         if normalized.is_empty()
-            || aliases
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(normalized))
+            || aliases.iter().any(|existing: &String| existing.eq_ignore_ascii_case(normalized))
         {
             continue;
         }
@@ -377,29 +399,34 @@ pub fn active_identity() -> Option<ModIdentity> {
     let current_thread = unsafe { GetCurrentThreadId() };
     let mut matching = scopes
         .iter()
-        .filter(|scope| scope.thread_id == current_thread)
-        .map(|scope| scope.identity.clone());
+        .filter(|scope| scope.thread_id == current_thread);
     let first = matching.next()?;
-    matching.next().is_none().then_some(first)
+    matching.next().is_none().then(|| first.identity.clone())
 }
 
 pub fn active_context_text() -> String {
     let Ok(scopes) = active_scopes().try_lock() else {
         return "<active-scope-lock-unavailable>".to_string();
     };
+    format_active_context(&scopes)
+}
+
+fn format_active_context(scopes: &[ActiveScope]) -> String {
     if scopes.is_empty() {
         return "<none>".to_string();
     }
-    scopes
-        .iter()
-        .map(|scope| {
-            format!(
-                "{} ({}) phase={} thread={}",
-                scope.identity.name, scope.identity.id, scope.phase, scope.thread_id
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
+    let mut text = String::with_capacity(scopes.len().saturating_mul(96).min(256 * 1024));
+    for (index, scope) in scopes.iter().enumerate() {
+        if index != 0 {
+            text.push_str(" | ");
+        }
+        let _ = write!(
+            text,
+            "{} ({}) phase={} thread={}",
+            scope.identity.name, scope.identity.id, scope.phase, scope.thread_id,
+        );
+    }
+    text
 }
 
 pub fn resolve_output_owner(line: &str) -> Option<ModIdentity> {
@@ -468,54 +495,71 @@ pub fn inventory_text() -> String {
     let Ok(registry) = mods().try_lock() else {
         return "<mod-registry-lock-unavailable>".to_string();
     };
-    if registry.entries.is_empty() {
+    format_inventory(&registry.entries)
+}
+
+fn format_inventory(entries: &[ModIdentity]) -> String {
+    if entries.is_empty() {
         return "<none>".to_string();
     }
-    registry
-        .entries
-        .iter()
-        .map(|identity| {
-            format!(
-                "name={} id={} version={} kind={} state={} handle={} path={}",
-                identity.name,
-                identity.id,
-                identity.version.as_deref().unwrap_or("unknown"),
-                identity.kind,
-                identity.state,
-                identity.module_handle.as_deref().unwrap_or("none"),
-                identity.dll_path,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n")
+    let mut text = String::with_capacity(entries.len().saturating_mul(160).min(256 * 1024));
+    for (index, identity) in entries.iter().enumerate() {
+        if index != 0 {
+            text.push_str("\r\n");
+        }
+        let _ = write!(
+            text,
+            "name={} id={} version={} kind={} state={} handle={} path={}",
+            identity.name,
+            identity.id,
+            identity.version.as_deref().unwrap_or("unknown"),
+            identity.kind,
+            identity.state,
+            identity.module_handle.as_deref().unwrap_or("none"),
+            identity.dll_path,
+        );
+    }
+    text
 }
 
 pub fn recent_events_text(limit: usize) -> String {
     let Ok(events) = events().try_lock() else {
         return "<mod-event-lock-unavailable>".to_string();
     };
+    format_recent_events(&events, limit)
+}
+
+fn format_recent_events(events: &VecDeque<LifecycleEvent>, limit: usize) -> String {
     if events.is_empty() {
         return "<none>".to_string();
     }
-    events
-        .iter()
-        .rev()
-        .take(limit)
-        .rev()
-        .map(|event| {
-            format!(
-                "#{} {} thread={} mod={} ({}) phase={} detail={}",
-                event.sequence,
-                event.timestamp,
-                event.thread_id,
-                event.mod_name,
-                event.mod_id,
-                event.phase,
-                event.detail,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n")
+    let mut text = String::with_capacity(events.len().min(limit).saturating_mul(160).min(256 * 1024));
+    for (index, event) in events.iter().skip(events.len().saturating_sub(limit)).enumerate() {
+        if index != 0 {
+            text.push_str("\r\n");
+        }
+        let _ = write!(
+            text,
+            "#{} {} thread={} mod={} ({}) phase={} detail={}",
+            event.sequence,
+            event.timestamp,
+            event.thread_id,
+            event.mod_name,
+            event.mod_id,
+            event.phase,
+            event.detail,
+        );
+    }
+    text
+}
+
+fn push_lifecycle_event(queue: &mut VecDeque<LifecycleEvent>, event: LifecycleEvent) {
+    // Drop the oldest entry before push so a full 256-entry ring never
+    // needs a transient 257th slot (which would double its backing buffer).
+    while queue.len() >= 256 {
+        queue.pop_front();
+    }
+    queue.push_back(event);
 }
 
 pub fn record_lifecycle(identity: &ModIdentity, phase: &str, detail: &str) {
@@ -530,10 +574,7 @@ pub fn record_lifecycle(identity: &ModIdentity, phase: &str, detail: &str) {
     };
     let sequence = event.sequence;
     let mut queue = events().lock().unwrap_or_else(|error| error.into_inner());
-    queue.push_back(event);
-    while queue.len() > 256 {
-        queue.pop_front();
-    }
+    push_lifecycle_event(&mut queue, event);
     drop(queue);
 
     let scope = format!("mod:{}", identity.name);
@@ -617,6 +658,82 @@ mod tests {
             module_handle: None,
             state: "loaded".into(),
         }
+    }
+
+    #[test]
+    fn large_alias_sets_preserve_first_spelling_and_order() {
+        let path = Path::new(r"D:\Mods\Alpha.dll");
+        for count in [0, 4, 32, 64, 96, 128, 512, 2048] {
+            let extras: Vec<_> = (0..count).map(|i| match i % 7 {
+                0 => " ALPHA ".to_string(),
+                1 => " 地图 ".to_string(),
+                2 => format!(" alias{} ", i / 2),
+                _ => format!("Alias{i}"),
+            }).collect();
+            let mut reference = Vec::<String>::new();
+            for value in ["Alpha", " alpha ", "Alpha"].into_iter().chain(extras.iter().map(String::as_str)) {
+                let normalized = value.trim();
+                if !normalized.is_empty()
+                    && !reference.iter().any(|old| old.eq_ignore_ascii_case(normalized))
+                {
+                    reference.push(normalized.to_string());
+                }
+            }
+            assert_eq!(default_aliases("Alpha", " alpha ", path, &extras), reference);
+        }
+        let repeated = vec![" ALPHA ".to_string(); 2048];
+        assert_eq!(default_aliases("Alpha", "alpha", path, &repeated), ["Alpha"]);
+    }
+
+    fn fixture_event(sequence: u64) -> LifecycleEvent {
+        LifecycleEvent {
+            sequence,
+            timestamp: "2027-01-01 00:00:01.234".into(),
+            thread_id: 7,
+            mod_id: format!("id-{sequence}"),
+            mod_name: "测试 Mod".into(),
+            phase: "load_begin".into(),
+            detail: "detail with \r\n line break".into(),
+        }
+    }
+
+    #[test]
+    fn crash_diagnostic_text_keeps_original_fields_and_separators() {
+        let entries = [entry("测试", &["abc"]), entry("M2", &["alias"])];
+        let expected = entries.iter().map(|m| format!(
+            "name={} id={} version={} kind={} state={} handle={} path={}",
+            m.name, m.id, m.version.as_deref().unwrap_or("unknown"), m.kind, m.state,
+            m.module_handle.as_deref().unwrap_or("none"), m.dll_path,
+        )).collect::<Vec<_>>().join("\r\n");
+        assert_eq!(format_inventory(&entries), expected);
+        assert_eq!(format_inventory(&[]), "<none>");
+        let events: VecDeque<_> = (1..=4).map(fixture_event).collect();
+        for limit in [0, 1, 3, 4, 99] {
+            let expected = events.iter().rev().take(limit).rev().map(|e| format!(
+                "#{} {} thread={} mod={} ({}) phase={} detail={}",
+                e.sequence, e.timestamp, e.thread_id, e.mod_name, e.mod_id, e.phase, e.detail,
+            )).collect::<Vec<_>>().join("\r\n");
+            assert_eq!(format_recent_events(&events, limit), expected);
+        }
+        assert_eq!(format_recent_events(&VecDeque::new(), 0), "<none>");
+        let scopes = [
+            ActiveScope { token: 1, identity: entries[0].clone(), phase: "加载".into(), thread_id: 7 },
+            ActiveScope { token: 2, identity: entries[1].clone(), phase: "start".into(), thread_id: 9 },
+        ];
+        assert_eq!(format_active_context(&[]), "<none>");
+        assert_eq!(format_active_context(&scopes), "测试 (测试) phase=加载 thread=7 | M2 (M2) phase=start thread=9");
+    }
+
+    #[test]
+    fn recent_lifecycle_ring_retains_last_256_without_extra_capacity() {
+        let mut events = VecDeque::new();
+        for i in 0..1024 {
+            push_lifecycle_event(&mut events, fixture_event(i));
+        }
+        assert_eq!(events.len(), 256);
+        assert_eq!(events.front().unwrap().sequence, 768);
+        assert_eq!(events.back().unwrap().sequence, 1023);
+        assert!(events.capacity() <= 256);
     }
 
     #[test]

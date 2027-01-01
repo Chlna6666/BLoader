@@ -275,7 +275,7 @@ fn verify_artifact(
     let mut bytes = Vec::with_capacity(spec.size_bytes as usize);
     file.by_ref().take(protocol::MAX_MODULE_BYTES + 1)
         .read_to_end(&mut bytes).map_err(|_| "FILE_UNSAFE")?;
-    if bytes.len() as u64 != spec.size_bytes || !pe_x64_dll(&bytes) {
+    if bytes.len() as u64 != spec.size_bytes || !pe_native_dll(&bytes) {
         return Err("FILE_UNSAFE");
     }
     let digest = Sha256::digest(&bytes);
@@ -305,12 +305,31 @@ fn same_or_child(candidate: &Path, root: &Path) -> bool {
     })
 }
 
-fn pe_x64_dll(bytes: &[u8]) -> bool {
-    if bytes.get(..2) != Some(b"MZ".as_slice()) || bytes.len() < 64 { return false; }
+/// Only native modules matching BLoader's own process ABI are accepted.
+/// ARM64EC/ARM64X are deliberately not inferred from 64-bit pointer widths.
+fn pe_native_dll(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: u16 = 0x8664;
+    #[cfg(target_arch = "aarch64")]
+    const MACHINE: u16 = 0xAA64;
+    pe_dll_for_machine(bytes, MACHINE)
+}
+
+fn pe_dll_for_machine(bytes: &[u8], expected_machine: u16) -> bool {
+    if bytes.get(..2) != Some(b"MZ".as_slice()) { return false; }
     let Some(offset) = bytes.get(60..64).and_then(|slice| slice.try_into().ok())
         .map(u32::from_le_bytes).map(|offset| offset as usize) else { return false };
-    let Some(header) = bytes.get(offset..offset.saturating_add(24)) else { return false };
-    header.starts_with(b"PE\0\0\x64\x86") && (header[23] & 0x20) != 0
+    if offset < 64 { return false; }
+    let Some(header) = bytes.get(offset..offset.saturating_add(26)) else { return false };
+    if &header[..4] != b"PE\0\0" { return false; }
+    let word = |start| u16::from_le_bytes([header[start], header[start + 1]]);
+    let (machine, sections, optional_size, characteristics, magic) =
+        (word(4), word(6) as usize, word(20) as usize, word(22), word(24));
+    machine == expected_machine && sections != 0 && optional_size >= 112
+        && characteristics & 0x2002 == 0x2002 && magic == 0x20B
+        && offset.checked_add(24).and_then(|value| value.checked_add(optional_size))
+            .and_then(|value| value.checked_add(sections * 40))
+            .is_some_and(|end| end <= bytes.len())
 }
 
 fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
@@ -363,8 +382,29 @@ mod tests {
     }
 
     #[test]
+    fn native_module_architecture_and_pe_structure_are_exact() {
+        let mut image = vec![0; 512];
+        image[..2].copy_from_slice(b"MZ");
+        image[60..64].copy_from_slice(&128u32.to_le_bytes());
+        image[128..132].copy_from_slice(b"PE\0\0");
+        image[134..136].copy_from_slice(&1u16.to_le_bytes());
+        image[148..150].copy_from_slice(&240u16.to_le_bytes());
+        image[150..152].copy_from_slice(&0x2002u16.to_le_bytes());
+        image[152..154].copy_from_slice(&0x20Bu16.to_le_bytes());
+        for machine in [0x8664u16, 0xAA64, 0xA641, 0xA64E] {
+            image[132..134].copy_from_slice(&machine.to_le_bytes());
+            assert_eq!(pe_dll_for_machine(&image, 0x8664), machine == 0x8664);
+            assert_eq!(pe_dll_for_machine(&image, 0xAA64), machine == 0xAA64);
+        }
+        image[132..134].copy_from_slice(&0xAA64u16.to_le_bytes());
+        assert!(!pe_dll_for_machine(&image[..400], 0xAA64));
+        image[134..136].fill(0);
+        assert!(!pe_dll_for_machine(&image, 0xAA64));
+    }
+
+    #[test]
     fn rejects_non_pe_payloads_and_incomplete_headers() {
-        assert!(!pe_x64_dll(b"MZ"));
-        assert!(!pe_x64_dll(&[0u8; 128]));
+        assert!(!pe_native_dll(b"MZ"));
+        assert!(!pe_native_dll(&[0u8; 128]));
     }
 }

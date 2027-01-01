@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
@@ -54,12 +55,36 @@ pub fn loader_module_handle() -> usize {
     LOADER_MODULE.load(Ordering::Acquire)
 }
 
+struct ProcessPaths {
+    exe: PathBuf,
+    directory: PathBuf,
+}
+
+// Windows' process executable module is stable for the lifetime of the
+// process. Cache only a successful query; arbitrary DLL handles remain
+// uncached because they can be unloaded/reused. Initialize the value before
+// publishing to avoid owning an initialization lock during the Win32 call.
+static PROCESS_PATHS: OnceLock<ProcessPaths> = OnceLock::new();
+
+fn process_paths() -> Option<&'static ProcessPaths> {
+    if let Some(paths) = PROCESS_PATHS.get() {
+        return Some(paths);
+    }
+    let exe = query_module_path(0);
+    if exe.as_os_str().is_empty() {
+        return None;
+    }
+    let directory = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let _ = PROCESS_PATHS.set(ProcessPaths { exe, directory });
+    PROCESS_PATHS.get()
+}
+
 pub fn get_exe_path() -> PathBuf {
-    get_module_path(0)
+    process_paths().map(|paths| paths.exe.clone()).unwrap_or_default()
 }
 
 pub fn get_exe_directory() -> PathBuf {
-    get_module_directory(0)
+    process_paths().map(|paths| paths.directory.clone()).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn get_loader_directory() -> PathBuf {
@@ -74,6 +99,13 @@ pub fn get_loader_directory() -> PathBuf {
 }
 
 pub fn get_module_path(module: usize) -> PathBuf {
+    if module == 0 {
+        return get_exe_path();
+    }
+    query_module_path(module)
+}
+
+fn query_module_path(module: usize) -> PathBuf {
     let handle = (module != 0).then_some(HMODULE(module as *mut _));
     let mut short = [0u16; 260];
     let len = unsafe { GetModuleFileNameW(handle, &mut short) } as usize;
@@ -91,6 +123,9 @@ pub fn get_module_path(module: usize) -> PathBuf {
 }
 
 pub fn get_module_directory(module: usize) -> PathBuf {
+    if module == 0 {
+        return get_exe_directory();
+    }
     get_module_path(module)
         .parent()
         .map(Path::to_path_buf)
@@ -169,10 +204,10 @@ pub fn library_load_error(api: &str, error: &windows::core::Error, entry: &Path)
             " entry DLL exists. An indirect dependency may be absent; Windows did not name it. Check the Mod's original dependencies and installation layout."
         }
         0x8007_00C1 | 0x8007_00D8 => match pe_machine(entry) {
-            Some(machine) if cfg!(target_arch = "x86_64") && machine != 0x8664 => {
+            Some(machine) if (cfg!(target_arch = "x86_64") && machine != 0x8664) || (cfg!(target_arch = "aarch64") && machine != 0xAA64) => {
                 return format!(
-                    "{api} failed code=0x{hr:08X} message={} hint=Entry DLL machine 0x{machine:04X} is not x64. Use the x64 build from the original package.",
-                    error.message()
+                    "{api} failed code=0x{hr:08X} message={} hint=Entry DLL machine 0x{machine:04X} does not match {}. Use the matching build from the original package.",
+                    error.message(), std::env::consts::ARCH
                 );
             }
             _ => {
@@ -204,7 +239,7 @@ pub fn library_load_error(api: &str, error: &windows::core::Error, entry: &Path)
     )
 }
 
-fn pe_machine(path: &Path) -> Option<u16> {
+pub(crate) fn pe_machine(path: &Path) -> Option<u16> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut dos = [0; 64];
     file.read_exact(&mut dos).ok()?;
@@ -226,4 +261,20 @@ pub fn set_exe_cwd() -> bool {
     let dir = get_exe_directory();
     let wide_path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe { SetCurrentDirectoryW(PCWSTR(wide_path.as_ptr())).as_bool() }
+}
+
+#[cfg(test)]
+mod process_path_tests {
+    use super::*;
+
+    #[test]
+    fn cached_executable_paths_match_native_query() {
+        let native = query_module_path(0);
+        assert!(!native.as_os_str().is_empty());
+        let directory = native.parent().unwrap();
+        assert_eq!(get_exe_path(), native);
+        assert_eq!(get_module_path(0), native);
+        assert_eq!(get_exe_directory(), directory);
+        assert_eq!(get_module_directory(0), directory);
+    }
 }

@@ -12,6 +12,28 @@ fn command_output(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+// Rust 1.101 stabilized per-function optimization goals. Keep older supported
+// toolchains working, and allow controlled A/B release builds without editing
+// any production source. The release profile still prioritizes binary size.
+fn configure_function_optimization(rustc_version: &str) {
+    println!("cargo:rustc-check-cfg=cfg(bloader_optimize)");
+    println!("cargo:rerun-if-env-changed=BLOADER_DISABLE_FUNCTION_OPTIMIZE");
+    let Some(release) = rustc_version.split_whitespace().nth(1) else {
+        return;
+    };
+    let mut fields = release.split('.');
+    let major = fields.next().and_then(|value| value.parse::<u32>().ok());
+    let minor = fields.next().and_then(|value| value.parse::<u32>().ok());
+    let supported = match (major, minor) {
+        (Some(major), Some(minor)) => {
+            major > 1 || major == 1 && (minor > 101 || minor == 101 && !release.contains('-'))
+        }
+        _ => false,
+    };
+    if supported && env::var_os("BLOADER_DISABLE_FUNCTION_OPTIMIZE").is_none() {
+        println!("cargo:rustc-cfg=bloader_optimize");
+    }
+}
 fn emit_build_metadata() {
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "unknown".to_string());
@@ -21,6 +43,7 @@ fn emit_build_metadata() {
     let debug_info = env::var("DEBUG").unwrap_or_else(|_| "unknown".to_string());
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rustc_version = command_output(&rustc, &["--version"]);
+    configure_function_optimization(&rustc_version);
     let git_commit = command_output("git", &["rev-parse", "--short=12", "HEAD"]);
     let source_date_epoch = env::var("SOURCE_DATE_EPOCH").unwrap_or_else(|_| "unset".to_string());
 

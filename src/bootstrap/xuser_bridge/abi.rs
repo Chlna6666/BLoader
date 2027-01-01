@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // ABI ordering is adapted from WineGDK's xuser/provider definitions. This
-// project targets Windows x64, where all vtable entries use the Microsoft x64
-// calling convention.
+// vtable uses the platform Windows system ABI (native x64 or experimental
+// native ARM64); ARM64EC and cross-architecture vtable dispatch are not supported.
 
 use core::ffi::{c_char, c_void};
 

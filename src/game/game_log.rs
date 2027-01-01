@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{s, w};
@@ -164,8 +164,8 @@ pub unsafe fn install() -> bool {
             let Some(proc) = GetProcAddress(module, export) else {
                 continue;
             };
-            match MinHook::create_hook(proc as *mut c_void, detour) {
-                Ok(trampoline) => match MinHook::enable_hook(proc as *mut c_void) {
+            match Hook::create_hook(proc as *mut c_void, detour) {
+                Ok(trampoline) => match Hook::enable_hook(proc as *mut c_void) {
                     Ok(()) => {
                         slot.store(trampoline as usize, Ordering::Release);
                         installed += 1;
@@ -174,7 +174,7 @@ pub unsafe fn install() -> bool {
                         logging::warn_message(&format!(
                             "[game-log] {export_name} enable failed: {error:?}"
                         ));
-                        let _ = MinHook::remove_hook(proc as *mut c_void);
+                        let _ = Hook::remove_hook(proc as *mut c_void);
                     }
                 },
                 Err(error) => {

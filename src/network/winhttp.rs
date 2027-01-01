@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use crate::platform::logging;
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 
 type H = *mut c_void;
 type B = i32;
@@ -405,7 +405,7 @@ unsafe fn install_hooks() -> Result<(), String> {
         if addr.is_null() {
             return Err(format!("WinHTTP export missing: {:?}", symbol));
         }
-        match MinHook::create_hook(addr as *mut c_void, *detour as *mut c_void) {
+        match Hook::create_hook(addr as *mut c_void, *detour as *mut c_void) {
             Ok(trampoline) => {
                 slot.store(trampoline, Ordering::Release);
                 installed.push(addr);
@@ -415,7 +415,7 @@ unsafe fn install_hooks() -> Result<(), String> {
             }
         }
     }
-    if let Err(error) = MinHook::enable_all_hooks() {
+    if let Err(error) = Hook::enable_all_hooks() {
         return Err(format!("MH_ApplyQueued failed: {error:?}"));
     }
     Ok(())

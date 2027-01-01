@@ -145,6 +145,7 @@ pub fn module_path_for_address(address: usize) -> Option<PathBuf> {
 /// Pure classification so the ownership rules stay testable without a game
 /// process. `exe_dir` is the directory of the running executable and
 /// `main_module` its full path.
+#[cfg_attr(bloader_optimize, optimize(speed))]
 pub fn classify_module_path(
     path: &Path,
     exe_dir: &Path,
@@ -154,11 +155,9 @@ pub fn classify_module_path(
     if stem.is_empty() {
         return None;
     }
-    let lower = stem.to_ascii_lowercase();
-    if lower == "bloader"
-        || lower.starts_with("bloader.")
-        || lower.starts_with("bl-runtime")
-        || lower.starts_with("bl_runtime")
+    if stem.eq_ignore_ascii_case("bloader")
+        || ["bloader.", "bl-runtime", "bl_runtime"].iter().any(|prefix|
+            stem.as_bytes().get(..prefix.len()).is_some_and(|value| value.eq_ignore_ascii_case(prefix.as_bytes())))
     {
         // Never attribute BLoader's own output back to itself: the console
         // sink already wrote that line.
@@ -181,13 +180,14 @@ pub fn classify_module_path(
         return Some(CapturedSource::Game);
     }
 
-    if GAME_RUNTIME_STEMS.contains(&lower.as_str()) {
+    if GAME_RUNTIME_STEMS.iter().any(|runtime| stem.eq_ignore_ascii_case(runtime)) {
         return Some(CapturedSource::Game);
     }
 
-    if SYSTEM_DIR_MARKERS
-        .iter()
-        .any(|marker| normalized_path.to_ascii_lowercase().contains(marker))
+    if SYSTEM_DIR_MARKERS.iter().any(|marker| {
+        let bytes = normalized_path.as_bytes();
+        bytes.windows(marker.len()).any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
+    })
     {
         return Some(CapturedSource::System);
     }
@@ -197,22 +197,43 @@ pub fn classify_module_path(
     Some(CapturedSource::Mod(stem.to_string()))
 }
 
-fn normalize(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\")
+#[cfg_attr(bloader_optimize, optimize(speed))]
+fn normalize(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if text.contains('/') {
+        std::borrow::Cow::Owned(text.replace('/', "\\"))
+    } else {
+        text
+    }
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn is_under(path: &str, directory: &str) -> bool {
-    let directory = directory.trim_end_matches('\\');
-    if directory.is_empty() {
-        return false;
-    }
-    let prefix = format!("{directory}\\");
-    path.len() > prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(&prefix)
+    let directory = directory.trim_end_matches('\\').as_bytes();
+    let path = path.as_bytes();
+    !directory.is_empty()
+        && path.len() > directory.len() + 1
+        && path[directory.len()] == b'\\'
+        && path[..directory.len()].eq_ignore_ascii_case(directory)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_prefix_nonmatch_cannot_slice_inside_utf8() {
+        assert!(!is_under(r"C:\中文\foo.dll", r"C:\abc"));
+        assert!(is_under(r"d:\游戏\Mods\foo.dll", r"D:\游戏"));
+        assert!(!is_under(r"D:\Game\", r"D:\Game"));
+        assert!(!is_under(r"D:\GameBackup\foo.dll", r"D:\Game"));
+        assert_eq!(classify_module_path(
+            Path::new(r"C:\中文\foo.dll"),
+            Path::new(r"C:\abc"),
+            Path::new(r"C:\abc\Minecraft.Windows.exe"),
+        ), Some(CapturedSource::Mod("foo".into())));
+    }
+
 
     fn exe_dir() -> PathBuf {
         PathBuf::from(r"C:\Games\Minecraft")

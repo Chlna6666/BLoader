@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use aes::Aes256;
 use aes::cipher::{BlockDecrypt, KeyInit};
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use sha2::{Digest, Sha256};
 
 use windows::Win32::Foundation::HMODULE;
@@ -216,7 +216,7 @@ pub fn install(config: &Config) -> bool {
         return false;
     }
 
-    if let Err(error) = unsafe { MinHook::enable_all_hooks() } {
+    if let Err(error) = unsafe { Hook::enable_all_hooks() } {
         HOOK_INSTALLED.store(false, Ordering::SeqCst);
         logging::warn_message(&format!("[net-hook] Failed to enable hooks: {error:?}"));
         return false;
@@ -382,7 +382,7 @@ unsafe fn hook_ws2_export(
     };
 
     let target_ptr = target as *mut c_void;
-    match MinHook::create_hook(target_ptr, detour) {
+    match Hook::create_hook(target_ptr, detour) {
         Ok(original) => {
             storage.store(original as usize, Ordering::Release);
             1

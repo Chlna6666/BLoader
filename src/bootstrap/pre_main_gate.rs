@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -12,7 +12,6 @@ use crate::platform::logging;
 
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
-const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x10B;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20B;
 const EXCEPTION_BREAKPOINT_CODE: u32 = 0x8000_0003;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -21,16 +20,41 @@ const PREMAIN_FAILURE_EXIT_CODE: u32 = 0xE017_0001;
 // x64 CONTEXT state flags. CONTEXT_XSTATE is deliberately requested separately:
 // Microsoft documents that it is not part of CONTEXT_ALL and that XState-aware
 // contexts require InitializeContext/CopyContext rather than a fixed-size struct copy.
-const CONTEXT_AMD64: u32 = 0x0010_0000;
-const CONTEXT_ALL_AMD64: u32 = CONTEXT_AMD64 | 0x0000_001F;
-const CONTEXT_XSTATE_AMD64: u32 = CONTEXT_AMD64 | 0x0000_0040;
+#[cfg(target_arch = "x86_64")]
+const CONTEXT_ALL_NATIVE: u32 = 0x0010_001F;
+#[cfg(target_arch = "x86_64")]
 const CONTEXT_XSTATE_COMPONENT_BIT: u32 = 0x0000_0040;
-const CONTEXT_MAX_CAPTURE_FLAGS: u32 = CONTEXT_ALL_AMD64 | CONTEXT_XSTATE_AMD64;
+#[cfg(target_arch = "aarch64")]
+const CONTEXT_ALL_NATIVE: u32 =
+    windows::Win32::System::Diagnostics::Debug::CONTEXT_ALL_ARM64.0;
+#[cfg(target_arch = "aarch64")]
+const CONTEXT_XSTATE_COMPONENT_BIT: u32 = 0x0000_0020;
+const CONTEXT_MAX_CAPTURE_FLAGS: u32 = CONTEXT_ALL_NATIVE | CONTEXT_XSTATE_COMPONENT_BIT;
+
+#[cfg(target_arch = "x86_64")]
+type BreakpointWord = u8;
+#[cfg(target_arch = "x86_64")]
+type AtomicBreakpointWord = std::sync::atomic::AtomicU8;
+#[cfg(target_arch = "x86_64")]
+const BREAKPOINT_WORD: BreakpointWord = 0xCC;
+#[cfg(target_arch = "x86_64")]
+const GATE_MODE: &str = "oep-int3-xstate-context-trampoline";
+
+#[cfg(target_arch = "aarch64")]
+type BreakpointWord = u32;
+#[cfg(target_arch = "aarch64")]
+type AtomicBreakpointWord = AtomicU32;
+// MSVC __debugbreak on ARM64 uses BRK #0xF000.
+#[cfg(target_arch = "aarch64")]
+const BREAKPOINT_WORD: BreakpointWord = 0xD43E_0000;
+#[cfg(target_arch = "aarch64")]
+const GATE_MODE: &str = "oep-brk-native-context-trampoline";
+const BREAKPOINT_SIZE: usize = std::mem::size_of::<BreakpointWord>();
 const SAVED_CONTEXT_BUFFER_SIZE: usize = 64 * 1024;
 
 static ENTRY_POINT: AtomicUsize = AtomicUsize::new(0);
 static STARTUP_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static ORIGINAL_BYTE: AtomicU8 = AtomicU8::new(0);
+static ORIGINAL_WORD: AtomicBreakpointWord = AtomicBreakpointWord::new(0);
 static GATE_ARMED: AtomicBool = AtomicBool::new(false);
 static BYTE_RESTORED: AtomicBool = AtomicBool::new(false);
 static GATE_HIT: AtomicBool = AtomicBool::new(false);
@@ -97,7 +121,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Arms a one-byte INT3 gate at the host executable's original entry point.
+/// Arms a native breakpoint gate at the host executable's original entry point.
 ///
 /// BLoader is statically imported by the BMCBL PE patch. DllMain only installs
 /// this gate while the Windows loader lock is held. No third-party DLL is loaded
@@ -130,8 +154,16 @@ pub unsafe fn install_for_process_start(static_process_attach: bool) -> bool {
         return false;
     };
 
-    let original_byte = ptr::read_volatile(entry_point as *const u8);
-    if original_byte == 0xCC {
+    if entry_point % BREAKPOINT_SIZE != 0 {
+        logging::write_bootstrap_marker("premain-gate.install.failed reason=misaligned-oep");
+        return false;
+    }
+    let original_word = ptr::read_volatile(entry_point as *const BreakpointWord);
+    #[cfg(target_arch = "x86_64")]
+    let already_breakpoint = original_word == BREAKPOINT_WORD;
+    #[cfg(target_arch = "aarch64")]
+    let already_breakpoint = original_word & 0xFFE0_001F == 0xD420_0000;
+    if already_breakpoint {
         logging::write_bootstrap_marker(&format!(
             "premain-gate.install.skipped reason=oep-already-breakpoint oep=0x{entry_point:X}"
         ));
@@ -146,7 +178,7 @@ pub unsafe fn install_for_process_start(static_process_attach: bool) -> bool {
     };
 
     ENTRY_POINT.store(entry_point, Ordering::Release);
-    ORIGINAL_BYTE.store(original_byte, Ordering::Release);
+    ORIGINAL_WORD.store(original_word, Ordering::Release);
     STARTUP_THREAD_ID.store(get_current_thread_id(), Ordering::Release);
     BYTE_RESTORED.store(false, Ordering::Release);
     GATE_HIT.store(false, Ordering::Release);
@@ -169,7 +201,7 @@ pub unsafe fn install_for_process_start(static_process_attach: bool) -> bool {
     }
     VEH_HANDLE.store(handler as usize, Ordering::Release);
 
-    if !write_code_byte(entry_point, 0xCC) {
+    if !write_breakpoint_word(entry_point, BREAKPOINT_WORD) {
         let handle = VEH_HANDLE.swap(0, Ordering::AcqRel);
         if handle != 0 {
             let _ = remove_vectored_exception_handler(handle as *mut c_void);
@@ -184,7 +216,7 @@ pub unsafe fn install_for_process_start(static_process_attach: bool) -> bool {
 
     GATE_ARMED.store(true, Ordering::Release);
     logging::write_bootstrap_marker(&format!(
-        "premain-gate.armed mode=oep-int3-xstate-context-trampoline oep=0x{entry_point:X} startup_thread={} context_capacity_flags=0x{capacity_flags:08X} context_buffer_len={context_length}",
+        "premain-gate.armed mode={GATE_MODE} oep=0x{entry_point:X} startup_thread={} context_capacity_flags=0x{capacity_flags:08X} context_buffer_len={context_length}",
         STARTUP_THREAD_ID.load(Ordering::Acquire),
     ));
     true
@@ -210,7 +242,11 @@ unsafe fn initialize_saved_context() -> Option<(*mut CONTEXT, u32, u32)> {
     ) != 0
         && !context.is_null()
     {
-        return Some((context, CONTEXT_MAX_CAPTURE_FLAGS, context_length));
+        #[cfg(target_arch = "x86_64")]
+        let flags = CONTEXT_MAX_CAPTURE_FLAGS;
+        #[cfg(target_arch = "aarch64")]
+        let flags = (*context).ContextFlags.0;
+        return Some((context, flags, context_length));
     }
 
     // InitializeContext may have touched the length on failure. Reset it before
@@ -219,13 +255,17 @@ unsafe fn initialize_saved_context() -> Option<(*mut CONTEXT, u32, u32)> {
     context_length = SAVED_CONTEXT_BUFFER_SIZE as u32;
     if initialize_context(
         buffer,
-        CONTEXT_ALL_AMD64,
+        CONTEXT_ALL_NATIVE,
         &mut context,
         &mut context_length,
     ) != 0
         && !context.is_null()
     {
-        return Some((context, CONTEXT_ALL_AMD64, context_length));
+        #[cfg(target_arch = "x86_64")]
+        let flags = CONTEXT_ALL_NATIVE;
+        #[cfg(target_arch = "aarch64")]
+        let flags = (*context).ContextFlags.0;
+        return Some((context, flags, context_length));
     }
 
     None
@@ -233,8 +273,8 @@ unsafe fn initialize_saved_context() -> Option<(*mut CONTEXT, u32, u32)> {
 
 /// First-chance VEH for the OEP breakpoint.
 ///
-/// The handler restores the OEP byte, copies processor state with CopyContext,
-/// redirects RIP to the ordinary trampoline, and returns. No BLoader bootstrap,
+/// The handler restores the OEP instruction, copies processor state with CopyContext,
+/// redirects the instruction pointer to the ordinary trampoline, and returns. No BLoader bootstrap,
 /// logging, allocation, or third-party loading is performed here.
 unsafe extern "system" fn pre_main_vectored_handler(
     exception: *mut EXCEPTION_POINTERS,
@@ -268,8 +308,8 @@ unsafe extern "system" fn pre_main_vectored_handler(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        let original = ORIGINAL_BYTE.load(Ordering::Acquire);
-        if !write_code_byte(entry_point, original) {
+        let original = ORIGINAL_WORD.load(Ordering::Acquire);
+        if !write_breakpoint_word(entry_point, original) {
             let _ = terminate_process(get_current_process(), PREMAIN_FAILURE_EXIT_CODE);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -296,6 +336,24 @@ unsafe extern "system" fn pre_main_vectored_handler(
     SOURCE_CONTEXT_FLAGS.store(source_flags, Ordering::Release);
     COPIED_CONTEXT_FLAGS.store(copy_flags, Ordering::Release);
 
+    // ARM64 must have control, integer and SIMD/FPU state to resume the OEP.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let full = windows::Win32::System::Diagnostics::Debug::CONTEXT_FULL_ARM64.0;
+        // Reject an unexpected debug context before branching into Rust. ARM64
+        // uses a fixed instruction width and a sixteen-byte aligned ABI stack.
+        // A single-step PSTATE cannot safely carry over to the bootstrap.
+        const CPSR_SINGLE_STEP: u32 = 1 << 21;
+        if copy_flags & full != full
+            || (*source_context).Pc != entry_point as u64
+            || (*source_context).Sp & 15 != 0
+            || (*source_context).Cpsr & CPSR_SINGLE_STEP != 0
+        {
+            let _ = terminate_process(get_current_process(), PREMAIN_FAILURE_EXIT_CODE);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
     // CopyContext is required for XState-aware contexts. A raw memcpy of only the
     // fixed CONTEXT structure loses the extended state area and its alignment.
     if copy_flags == 0 || copy_context(saved_context, copy_flags, source_context) == 0 {
@@ -311,10 +369,12 @@ unsafe extern "system" fn pre_main_vectored_handler(
         (*source_context).Rip = pre_main_dispatch as *const () as usize as u64;
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     {
-        let _ = terminate_process(get_current_process(), PREMAIN_FAILURE_EXIT_CODE);
-        return EXCEPTION_CONTINUE_EXECUTION;
+        // ARM64 instructions are fixed-width; resume at the restored entry
+        // point and retain the untouched native stack and link register.
+        (*saved_context).Pc = entry_point as u64;
+        (*source_context).Pc = pre_main_dispatch as *const () as usize as u64;
     }
 
     CONTEXT_SAVED.store(true, Ordering::Release);
@@ -399,11 +459,11 @@ unsafe fn terminate_for_gate_failure() -> ! {
     }
 }
 
-unsafe fn write_code_byte(address: usize, value: u8) -> bool {
+unsafe fn write_breakpoint_word(address: usize, value: BreakpointWord) -> bool {
     let mut old_protect = 0u32;
     if virtual_protect(
         address as *mut c_void,
-        1,
+        BREAKPOINT_SIZE,
         PAGE_EXECUTE_READWRITE,
         &mut old_protect,
     ) == 0
@@ -411,11 +471,16 @@ unsafe fn write_code_byte(address: usize, value: u8) -> bool {
         return false;
     }
 
-    ptr::write_volatile(address as *mut u8, value);
-    let _ = flush_instruction_cache(get_current_process(), address as *const c_void, 1);
-
+    ptr::write_volatile(address as *mut BreakpointWord, value);
+    let flushed = flush_instruction_cache(get_current_process(), address as *const c_void, BREAKPOINT_SIZE) != 0;
     let mut ignored = 0u32;
-    virtual_protect(address as *mut c_void, 1, old_protect, &mut ignored) != 0
+    let restored = virtual_protect(address as *mut c_void, BREAKPOINT_SIZE, old_protect, &mut ignored) != 0;
+    if !flushed || !restored {
+        // The instruction was already modified. Never remove the VEH and
+        // continue with uncertain instruction cache or page protection state.
+        terminate_for_gate_failure();
+    }
+    true
 }
 
 unsafe fn pe_entry_point(image_base: usize) -> Option<usize> {
@@ -433,15 +498,22 @@ unsafe fn pe_entry_point(image_base: usize) -> Option<usize> {
         return None;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    const HOST_MACHINE: u16 = 0x8664;
+    #[cfg(target_arch = "aarch64")]
+    const HOST_MACHINE: u16 = 0xAA64;
+    if read_u16(nt.checked_add(4)?)? != HOST_MACHINE {
+        return None;
+    }
     let optional = nt.checked_add(4 + 20)?;
     let magic = read_u16(optional)?;
-    if !matches!(magic, IMAGE_NT_OPTIONAL_HDR32_MAGIC | IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+    if magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || read_u16(nt.checked_add(20)?)? < 112 {
         return None;
     }
 
     let entry_rva = read_u32(optional.checked_add(16)?)? as usize;
     let size_of_image = read_u32(optional.checked_add(56)?)? as usize;
-    if entry_rva == 0 || size_of_image == 0 || entry_rva >= size_of_image {
+    if entry_rva == 0 || size_of_image == 0 || entry_rva.checked_add(BREAKPOINT_SIZE)? > size_of_image {
         return None;
     }
 

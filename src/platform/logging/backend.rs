@@ -1022,9 +1022,11 @@ fn write_captured_file_record(record: &CapturedRecord) {
 /// own log arrives through its native OutputDebugString channel; other
 /// sources keep their own names.
 fn external_scope(source: &str) -> String {
-    match source.trim().to_ascii_lowercase().as_str() {
-        "minecraft" | "bedrock" => "game-log".to_string(),
-        _ => format!("mod:{}", source.trim()),
+    let source = source.trim();
+    if source.eq_ignore_ascii_case("minecraft") || source.eq_ignore_ascii_case("bedrock") {
+        "game-log".to_string()
+    } else {
+        format!("mod:{source}")
     }
 }
 
@@ -1061,23 +1063,21 @@ fn known_external_scope(line: &str) -> Option<String> {
     let rest = line.trim_start().strip_prefix('[')?;
     let (tag, _) = rest.split_once(']')?;
     let tag = tag.trim();
-    if tag.is_empty()
-        || tag.chars().count() > 64
-        || !tag
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' '))
+    // The accepted character set is ASCII; byte length is character length.
+    if tag.is_empty() || tag.len() > 64 {
+        return None;
+    }
+    let (mut digit, mut dash) = (false, false);
+    for byte in tag.bytes() {
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-' | b'.' | b' ') {
+            return None;
+        }
+        digit |= byte.is_ascii_digit();
+        dash |= byte == b'-';
+    }
+    if (digit && dash) || ["INFO", "WARN", "ERROR", "DEBUG", "TRACE", "FATAL", "WARNING"]
+        .iter().any(|level| tag.eq_ignore_ascii_case(level))
     {
-        return None;
-    }
-    let upper = tag.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "INFO" | "WARN" | "ERROR" | "DEBUG" | "TRACE" | "FATAL" | "WARNING"
-    ) {
-        return None;
-    }
-    // A timestamp tag contains ':' or a date separator; a source name does not.
-    if tag.contains(':') || tag.chars().any(|ch| ch.is_ascii_digit()) && tag.contains('-') {
         return None;
     }
     Some(format!("mod:{tag}"))
@@ -1092,19 +1092,20 @@ fn known_external_scope(line: &str) -> Option<String> {
 /// copy may carry a leading `[Logger]` tag that the parsed copy already
 /// stripped, and writers pad lines differently. Both differences are removed
 /// so every channel maps to the same key.
-fn captured_line_key(message: &str) -> String {
+#[cfg_attr(bloader_optimize, optimize(speed))]
+fn captured_line_key(message: &str) -> &str {
     let mut text = message.trim();
     if let Some(rest) = text.strip_prefix('[')
         && let Some((tag, tail)) = rest.split_once(']')
     {
         // A leading tag that is not a level word is the writer's own name; the
         // parsed copy of the same line has it stripped already.
-        let upper = tag.trim().to_ascii_uppercase();
-        if !matches!(upper.as_str(), "INFO" | "WARN" | "ERROR" | "DEBUG" | "TRACE") {
+        let tag = tag.trim();
+        if !["INFO", "WARN", "ERROR", "DEBUG", "TRACE"].iter().any(|level| tag.eq_ignore_ascii_case(level)) {
             text = tail.trim();
         }
     }
-    text.to_string()
+    text
 }
 
 fn record_captured_line_once(record: &CapturedRecord) -> bool {
@@ -1138,11 +1139,12 @@ fn record_captured_line_once(record: &CapturedRecord) -> bool {
     true
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn parse_external_structured_line(line: &str) -> Option<ExternalStructuredLine> {
     let first = line.strip_prefix('[')?;
     let first_end = first.find(']')?;
     let header = first[..first_end].trim();
-    let level_token = header.split_whitespace().last()?;
+    let level_token = header.split_whitespace().next_back()?;
     let level = external_level(level_token)?;
 
     let raw_timestamp = header.strip_suffix(level_token)?.trim();
@@ -1157,9 +1159,9 @@ fn parse_external_structured_line(line: &str) -> Option<ExternalStructuredLine> 
     };
     let timestamp_clock = timestamp_full
         .split_whitespace()
-        .last()
-        .map(str::to_string)
+        .next_back()
         .filter(|value| value.len() >= 8)
+        .map(str::to_string)
         .unwrap_or_else(|| current_console_timestamp().1);
 
     let second = first[first_end + 1..].trim_start().strip_prefix('[')?;
@@ -1174,7 +1176,7 @@ fn parse_external_structured_line(line: &str) -> Option<ExternalStructuredLine> 
 
     let message = sanitize_terminal_text(second[second_end + 1..].trim_start());
     Some(ExternalStructuredLine {
-        timestamp_full: timestamp_full.to_string(),
+        timestamp_full,
         timestamp_clock,
         level,
         source: source.to_string(),
@@ -1225,18 +1227,32 @@ fn parse_levilamina_console_line(line: &str) -> Option<ExternalStructuredLine> {
 }
 
 fn external_level(value: &str) -> Option<Level> {
-    match value.trim().to_ascii_uppercase().as_str() {
-        // Standard level names used by BLoader and most loggers.
-        "ERROR" | "FATAL" | "ERR" => Some(Level::ERROR),
-        "WARN" | "WARNING" | "WRN" => Some(Level::WARN),
-        "INFO" | "INF" | "IFO" => Some(Level::INFO),
-        "DEBUG" | "DBG" => Some(Level::DEBUG),
-        "TRACE" | "TRC" => Some(Level::TRACE),
+    let value = value.trim();
+    // Dispatch by token length, comparing ASCII case without allocating.
+    // All recognized aliases below are ASCII and the original mapping is unchanged.
+    match value.len() {
+        3 if value.eq_ignore_ascii_case("ERR") => Some(Level::ERROR),
+        3 if value.eq_ignore_ascii_case("WRN") => Some(Level::WARN),
+        3 if value.eq_ignore_ascii_case("INF") || value.eq_ignore_ascii_case("IFO") => Some(Level::INFO),
+        3 if value.eq_ignore_ascii_case("DBG") => Some(Level::DEBUG),
+        3 if value.eq_ignore_ascii_case("TRC") => Some(Level::TRACE),
+        4 if value.eq_ignore_ascii_case("WARN") => Some(Level::WARN),
+        4 if value.eq_ignore_ascii_case("INFO") => Some(Level::INFO),
+        5 if value.eq_ignore_ascii_case("ERROR") || value.eq_ignore_ascii_case("FATAL") => Some(Level::ERROR),
+        5 if value.eq_ignore_ascii_case("DEBUG") => Some(Level::DEBUG),
+        5 if value.eq_ignore_ascii_case("TRACE") => Some(Level::TRACE),
+        7 if value.eq_ignore_ascii_case("WARNING") => Some(Level::WARN),
         _ => None,
     }
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn sanitize_terminal_text(value: &str) -> String {
+    // Most captured native log lines are ordinary printable ASCII.
+    // Preserve the Unicode/control-sequence fallback exactly.
+    if value.bytes().all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte)) {
+        return value.to_owned();
+    }
     let mut result = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -2075,6 +2091,27 @@ mod compact_console_tests {
 #[cfg(test)]
 mod external_line_tests {
     use super::*;
+
+    #[test]
+    fn external_parser_keeps_unicode_and_exact_alias_rules() {
+        assert_eq!(external_level("  wArNiNg  "), Some(Level::WARN));
+        assert_eq!(external_level("eRr"), Some(Level::ERROR));
+        assert_eq!(external_level("WARNx"), None);
+        assert_eq!(external_level("警告"), None);
+        assert_eq!(known_external_scope("[名词] a"), None);
+        assert_eq!(known_external_scope("[2027-01-01] a"), None);
+        assert_eq!(known_external_scope("[FaTaL] a"), None);
+        assert_eq!(known_external_scope("[Mod_Foo] a").as_deref(), Some("mod:Mod_Foo"));
+        let parsed = parse_external_structured_line("[2027-01-01 12:00:00.012 WARN][中文名称] 测试").unwrap();
+        assert_eq!(parsed.timestamp_full, "2027-01-01 12:00:00.012");
+        assert_eq!(parsed.timestamp_clock, "12:00:00.012");
+        assert_eq!(parsed.source, "中文名称");
+        assert_eq!(parsed.message, "测试");
+        assert_eq!(parsed.level, Level::WARN);
+        assert!(parse_external_structured_line("[2027-01-01 12:00:00 INFO][\0invalid] test").is_none());
+        assert!(parse_levilamina_console_line("12:00:00. INFO Game test").is_none());
+    }
+
 
     #[test]
     fn duplicate_channels_do_not_suppress_repeated_native_errors() {

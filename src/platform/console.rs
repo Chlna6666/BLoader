@@ -61,10 +61,51 @@ pub fn early_console_requested() -> bool {
     let Ok(content) = fs::read_to_string(path) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&content)
-        .ok()
-        .and_then(|value| value.get("enable_debug_console").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+    debug_console_enabled_in_json(&content)
+}
+
+fn debug_console_enabled_in_json(text: &str) -> bool {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde_json::Value;
+
+    #[derive(serde::Deserialize)]
+    #[serde(field_identifier)]
+    enum ConsoleKey {
+        #[serde(rename = "enable_debug_console")]
+        Enabled,
+        #[serde(other)]
+        Other,
+    }
+
+    struct ConsoleVisitor;
+    impl<'de> Visitor<'de> for ConsoleVisitor {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            let mut enabled = false;
+            while let Some(key) = map.next_key::<ConsoleKey>()? {
+                // Keep the full Value parser for every field, including unknown
+                // fields: malformed numbers, nested values and recursion limits
+                // must still reject the document. Do not retain the entire map.
+                let value = map.next_value::<Value>()?;
+                if matches!(key, ConsoleKey::Enabled) {
+                    // Match Value's last-wins semantics for duplicate keys.
+                    enabled = value.as_bool().unwrap_or(false);
+                }
+            }
+            Ok(enabled)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(text);
+    let Ok(enabled) = de.deserialize_map(ConsoleVisitor) else {
+        return false;
+    };
+    enabled && de.end().is_ok()
 }
 
 pub fn window_ready() -> bool {
@@ -620,4 +661,45 @@ pub fn start_input_listener() {
         .spawn(|| {
             thread::sleep(Duration::from_millis(100));
         });
+}
+
+#[cfg(test)]
+mod early_console_json_tests {
+    use super::debug_console_enabled_in_json;
+
+    fn original(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| value.get("enable_debug_console").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn early_console_matches_value_parser() {
+        for text in [
+            "{}", "[]", "null", "true",
+            r#"{"enable_debug_console":true}"#,
+            r#"{"enable_debug_console":false}"#,
+            r#"{"enable_debug_console":true,"enable_debug_console":null}"#,
+            r#"{"enable_debug_console":false,"enable_debug_console":true}"#,
+            r#"{"enable_debug\u005fconsole":true}"#,
+            r#"{"enable_debug_console":true} garbage"#,
+            r#"{"enable_debug_console":true,"nested":[1,]}"#,
+            r#"{"enable_debug_console":true,"nested":1e999}"#,
+            r#"{"enable_debug_console":true,"nested":"\ud800"}"#,
+            r#"{"enable_debug_console":true,"nested":{"enable_debug_console":false}}"#,
+        ] {
+            assert_eq!(debug_console_enabled_in_json(text), original(text), "{text}");
+        }
+        for depth in 0..150 {
+            for (open, close) in [("[", "]"), (r#"{"key":"#, "}")] {
+                // Validate recursion limits for nested unknown fields as before.
+                let text = format!(
+                    r#"{{"enable_debug_console":true,"nested":{}0{}}}"#,
+                    open.repeat(depth), close.repeat(depth),
+                );
+                assert_eq!(debug_console_enabled_in_json(&text), original(&text), "depth {depth}");
+            }
+        }
+    }
 }

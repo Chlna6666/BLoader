@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use core::ffi::c_void;
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -437,14 +437,14 @@ fn install_process_exit_hook() -> Result<(), String> {
     }
 
     let trampoline = unsafe {
-        MinHook::create_hook(
+        Hook::create_hook(
             target,
             rtl_exit_user_process_hook as *const () as *mut c_void,
         )
     }
     .map_err(|status| format!("MinHook create RtlExitUserProcess failed: {status:?}"))?;
     ORIGINAL_RTL_EXIT_USER_PROCESS.store(trampoline as usize, Ordering::Release);
-    unsafe { MinHook::enable_all_hooks() }
+    unsafe { Hook::enable_all_hooks() }
         .map_err(|status| format!("MinHook enable RtlExitUserProcess failed: {status:?}"))?;
 
     bridge_info(&format!(

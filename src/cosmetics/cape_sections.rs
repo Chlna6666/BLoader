@@ -25,90 +25,61 @@ fn official_creator(item: &Value) -> bool {
 fn item_components(row: &Value) -> Option<&Vec<Value>> {
     row.get("components")?.as_array()
 }
-pub(super) fn prototype_row(rows: &[Value]) -> Option<Value> {
-    rows.iter()
-        .filter(|row| row.get("controlId").and_then(Value::as_str) == Some("GridList"))
-        .filter(|row| {
-            item_components(row).is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|c| c.get("type").and_then(Value::as_str) == Some("headerComp"))
-                    && parts
-                        .iter()
-                        .any(|c| c.get("type").and_then(Value::as_str) == Some("itemListComp"))
-            })
-        })
-        // Prefer a normal Cosmos cape section, not a link to Inventory.
-        .find(|row| {
-            item_components(row).is_some_and(|parts| {
-                parts.iter().any(|c| {
-                    c.get("type").and_then(Value::as_str) == Some("itemListComp")
-                        && c.get("linksTo").is_none()
-                })
-            })
-        })
-        .cloned()
-        .or_else(|| {
-            rows.iter()
-                .find(|row| {
-                    row.get("controlId").and_then(Value::as_str) == Some("GridList")
-                        && item_components(row).is_some_and(|parts| {
-                            parts.iter().any(|c| {
-                                c.get("type").and_then(Value::as_str) == Some("headerComp")
-                            }) && parts.iter().any(|c| {
-                                c.get("type").and_then(Value::as_str) == Some("itemListComp")
-                            })
-                        })
-                })
-                .cloned()
-        })
-        // Modern Bedrock layouts can use StoreRow without a GridList header.
-        // Clone its native row structure instead of stuffing local capes into
-        // the owned item list, which loses the dedicated local cape section.
-        .or_else(|| {
-            rows.iter()
-                .filter(|row| {
-                    row.get("controlId").and_then(Value::as_str) == Some("StoreRow")
-                        && item_components(row).is_some_and(|components| {
-                            components.iter().any(|c| {
-                                c.get("type").and_then(Value::as_str) == Some("itemListComp")
-                                    && c.get("items").and_then(Value::as_array).is_some()
-                            })
-                        })
-                })
-                .find(|row| {
-                    item_components(row).is_some_and(|components| {
-                        components.iter().any(|c| {
-                            c.get("type").and_then(Value::as_str) == Some("itemListComp")
-                                && c.get("linksTo").is_none()
-                        })
-                    })
-                })
-                .or_else(|| rows.iter().find(|row| {
-                    row.get("controlId").and_then(Value::as_str) == Some("StoreRow")
-                        && item_components(row).is_some_and(|components| {
-                            components.iter().any(|c| {
-                                c.get("type").and_then(Value::as_str) == Some("itemListComp")
-                                    && c.get("items").and_then(Value::as_array).is_some()
-                            })
-                        })
-                }))
-                .cloned()
-        })
+pub(super) fn prototype_row(rows: &[Value]) -> Option<(usize, &Value)> {
+    let mut grid_fallback = None;
+    let mut store_preferred = None;
+    let mut store_fallback = None;
+    for (index, row) in rows.iter().enumerate() {
+        let kind = row.get("controlId").and_then(Value::as_str);
+        if !matches!(kind, Some("GridList" | "StoreRow")) {
+            continue;
+        }
+        let Some(parts) = item_components(row) else { continue };
+        let (mut header, mut list, mut unlinked, mut array) = (false, false, false, false);
+        for c in parts {
+            match c.get("type").and_then(Value::as_str) {
+                Some("headerComp") => header = true,
+                Some("itemListComp") => {
+                    list = true;
+                    unlinked |= c.get("linksTo").is_none();
+                    array |= c.get("items").and_then(Value::as_array).is_some();
+                }
+                _ => {}
+            }
+        }
+        if kind == Some("GridList") && header && list {
+            if unlinked {
+                return Some((index, row));
+            }
+            grid_fallback.get_or_insert((index, row));
+        } else if kind == Some("StoreRow") && array {
+            store_fallback.get_or_insert((index, row));
+            if unlinked {
+                store_preferred.get_or_insert((index, row));
+            }
+        }
+    }
+    grid_fallback.or(store_preferred).or(store_fallback)
 }
 pub(super) fn build_row(prototype: &Value, title: &str, items: Vec<Value>) -> Result<Value, String> {
-    let mut row = prototype.clone();
-    let components = row
-        .get_mut("components")
-        .and_then(Value::as_array_mut)
+    let original_components = item_components(prototype)
         .ok_or("cape section template is missing components")?;
-    // Do not clone the Owned section's Default button or other interactions.
-    components.retain(|c| {
-        matches!(
-            c.get("type").and_then(Value::as_str),
-            Some("headerComp" | "itemListComp" | "dispPreviewPieceComp")
-        )
-    });
+    // Copy only native controls and fields that survive this projection.
+    // Existing item lists can be large and are replaced below, not retained.
+    let original = prototype.as_object()
+        .ok_or("cape section template is missing components")?;
+    let mut row = Value::Object(original.iter().map(|(key, value)| {
+        (key.clone(), if key == "components" { Value::Null } else { value.clone() })
+    }).collect());
+    let mut components: Vec<Value> = original_components.iter().filter_map(|c| {
+        match c.get("type").and_then(Value::as_str) {
+            Some("headerComp" | "dispPreviewPieceComp") => Some(c.clone()),
+            Some("itemListComp") => Some(Value::Object(c.as_object()?.iter().map(|(key, value)| {
+                (key.clone(), if key == "items" { Value::Null } else { value.clone() })
+            }).collect())),
+            _ => None,
+        }
+    }).collect();
     // StoreRow often provides only itemListComp. Add a native-style header
     // to the cloned row so the user can find the local imports distinctly.
     if !components.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("headerComp")) {
@@ -118,7 +89,10 @@ pub(super) fn build_row(prototype: &Value, title: &str, items: Vec<Value>) -> Re
         }));
     }
     let n = items.len();
-    for c in components {
+    let mut lists_remaining = components.iter().filter(|c|
+        c.get("type").and_then(Value::as_str) == Some("itemListComp")).count();
+    let mut items = items;
+    for c in &mut components {
         match c.get("type").and_then(Value::as_str) {
             Some("headerComp") => {
                 let obj = c
@@ -132,7 +106,13 @@ pub(super) fn build_row(prototype: &Value, title: &str, items: Vec<Value>) -> Re
                 let obj = c.as_object_mut().ok_or("item list is not object")?;
                 obj.remove("linksTo");
                 obj.remove("linksToInfo");
-                obj.insert("items".into(), Value::Array(items.clone()));
+                lists_remaining -= 1;
+                let values = if lists_remaining == 0 {
+                    std::mem::take(&mut items)
+                } else {
+                    items.clone()
+                };
+                obj.insert("items".into(), Value::Array(values));
                 obj.insert("totalItems".into(), Value::from(n));
                 if let Some(config) = obj
                     .get_mut("customStoreRowConfiguration")
@@ -147,6 +127,7 @@ pub(super) fn build_row(prototype: &Value, title: &str, items: Vec<Value>) -> Re
             _ => {}
         }
     }
+    row["components"] = Value::Array(components);
     Ok(row)
 }
 fn project_official(item: &mut Value, identity_key: &str, allowlist: &HashSet<String>) -> bool {
@@ -262,7 +243,7 @@ pub fn inject_with_community(
     // solely because the row wrapper does not match an older Cosmos fixture.
     // In that case, append the new entries to an existing item list in place,
     // keeping every original item, receipt, and ownership field unchanged.
-    let Some(template) = prototype_row(rows) else {
+    let Some((template_index, template)) = prototype_row(rows) else {
         let new_count = official_new.len() + community_new.len() + local_new.len();
         let Some(component) = rows.iter_mut()
             .filter_map(|row| row.get_mut("components").and_then(Value::as_array_mut))
@@ -299,9 +280,7 @@ pub fn inject_with_community(
         .iter()
         .find(|row| row.get("controlId").and_then(Value::as_str) == Some("VerticalLineDivider"))
         .cloned();
-    let anchor = rows.iter()
-        .position(|row| row == &template)
-        .ok_or("cape section template disappeared during injection")? + 1;
+    let anchor = template_index + 1;
     let categories = [
         ("cosmetics.capes.section.official_catalog", official_new),
         ("cosmetics.capes.section.community", community_new),
@@ -318,7 +297,7 @@ pub fn inject_with_community(
         let title = crate::platform::i18n::tr(title_key);
         // Clone the same native layout template as the local cape list.
         // A synthetic StoreRow/card has no valid equip navigation here.
-        new_rows.push(build_row(&template, &title, items)?);
+        new_rows.push(build_row(template, &title, items)?);
     }
     rows.splice(anchor..anchor, new_rows);
     Ok(stats)
@@ -338,6 +317,62 @@ mod tests {
             {"controlId":"VerticalLineDivider","components":[{"type":"textureComp"}]}
         ]}]}})
     }
+    #[test]
+    fn prototype_selection_preserves_grid_and_store_priority() {
+        let grid = json!({"controlId":"GridList","components":[
+            {"type":"headerComp"}, {"type":"itemListComp","linksTo":"Inventory"}
+        ]});
+        let grid_preferred = json!({"controlId":"GridList","components":[
+            {"type":"headerComp"}, {"type":"itemListComp"}
+        ]});
+        let store_linked = json!({"controlId":"StoreRow","components":[
+            {"type":"itemListComp","items":[],"linksTo":"Inventory"}
+        ]});
+        // Existing behavior allows a second item list without linksTo to
+        // qualify the StoreRow even when its array is in the linked list.
+        let store_preferred = json!({"controlId":"StoreRow","components":[
+            {"type":"itemListComp","items":[],"linksTo":"Inventory"},
+            {"type":"itemListComp"}
+        ]});
+        let rows = [store_linked.clone(), store_preferred.clone(), grid.clone(),
+            grid_preferred.clone(), grid_preferred];
+        assert_eq!(prototype_row(&rows).map(|(i, _)| i), Some(3));
+        assert_eq!(prototype_row(&rows[..3]).map(|(i, _)| i), Some(2));
+        assert_eq!(prototype_row(&rows[..2]).map(|(i, _)| i), Some(1));
+        assert_eq!(prototype_row(&rows[..1]).map(|(i, _)| i), Some(0));
+        assert!(prototype_row(&[json!({"controlId":"GridList","components":[]})]).is_none());
+    }
+
+    #[test]
+    fn row_projection_preserves_fields_and_replaces_all_lists_without_mutating_template() {
+        let row = json!({"controlId":"GridList","metadata":{"custom":"keep"},"components":[
+            {"type":"headerComp","text":{"value":"Original","replacements":["old"]},"keep":7},
+            {"type":"itemListComp","items":[{"id":"previous"}],"linksTo":"Inventory",
+                "linksToInfo":{"old":true},"customStoreRowConfiguration":{"visibleOffersPerRow":0}},
+            {"type":"buttonComp","text":"discard"},
+            {"type":"dispPreviewPieceComp","custom":"keep"},
+            {"type":"itemListComp","items":[{"id":"other"}],"marker":"preserved"}
+        ]});
+        let original = row.clone();
+        let replacement = vec![json!({"id":"fresh","custom":"same"})];
+        let built = build_row(&row, "Local", replacement.clone()).unwrap();
+        assert_eq!(row, original);
+        assert_eq!(built["metadata"], row["metadata"]);
+        let comps = built["components"].as_array().unwrap();
+        assert_eq!(comps.len(), 4);
+        assert_eq!(comps[0]["text"]["value"], "Local (1)");
+        assert_eq!(comps[0]["text"]["replacements"], json!([]));
+        assert_eq!(comps[0]["keep"], 7);
+        assert_eq!(comps[1]["items"], json!(replacement));
+        assert_eq!(comps[1]["customStoreRowConfiguration"]["visibleOffersPerRow"], 6);
+        assert_eq!(comps[1]["customStoreRowConfiguration"]["maxOffers"], 1);
+        assert!(comps[1].get("linksTo").is_none());
+        assert!(comps[1].get("linksToInfo").is_none());
+        assert_eq!(comps[2], row["components"][3]);
+        assert_eq!(comps[3]["items"], json!(replacement));
+        assert_eq!(comps[3]["marker"], "preserved");
+    }
+
     #[test]
     fn distinct_official_community_local_rows_keep_owned_original() {
         let mut root = fixture();

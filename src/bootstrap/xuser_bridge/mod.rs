@@ -4,9 +4,6 @@
 // XGameRuntime export and every non-XUser runtime class stays in the official
 // Microsoft implementation.
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("BLoader's embedded XUser bridge currently supports Windows x64 only");
-
 pub(crate) mod abi;
 pub(crate) use xuser::user_xuid;
 mod crypto;
@@ -16,7 +13,7 @@ pub(crate) mod xasync;
 mod xuser;
 
 use core::ffi::c_void;
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use std::{
     mem,
     path::{Path, PathBuf},
@@ -252,7 +249,7 @@ fn install_hook(session: Option<Session>, custom_saves: bool) -> Result<HookInst
     ));
 
     let trampoline = unsafe {
-        MinHook::create_hook(target, query_api_hook as *const () as *mut c_void)
+        Hook::create_hook(target, query_api_hook as *const () as *mut c_void)
     }
     .map_err(|status| format!("MinHook create failed: {status:?}"))?;
     ORIGINAL_QUERY_API
@@ -266,7 +263,7 @@ fn install_hook(session: Option<Session>, custom_saves: bool) -> Result<HookInst
     if custom_saves {
         bridge_info("自定义云存档已通过 QueryApiImpl Hook 启用（官方 XGameSave 实现保持可回退）");
     }
-    unsafe { MinHook::enable_all_hooks() }
+    unsafe { Hook::enable_all_hooks() }
         .map_err(|status| format!("MinHook enable failed: {status:?}"))?;
 
     Ok(HookInstallReport {

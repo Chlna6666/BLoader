@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "BLoader"
-version = "0.2.136"
+version = "0.2.137"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/Chlna6666/BLoader"
@@ -26,7 +26,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 aho-corasick = "1.1"
 roxmltree = "0.21"
-minhook = "0.9.0"
 notify = "8.2.0"
 parking_lot = "0.12.3"
 aes = "0.8.4"
@@ -42,6 +41,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 flate2 = "1"
 brotli = "8"
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
+
+# Keep x64 MinHook unchanged; the ARM64 build uses MinHook-compatible SlimDetours.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+minhook = "0.9.0"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+minhook-detours-sys = "0.1.2"
 
 # Windows API
 [dependencies.windows]

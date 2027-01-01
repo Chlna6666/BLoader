@@ -129,7 +129,7 @@ impl ModuleSpec {
         valid_id(&self.plugin_id) && valid_id(&self.module_id)
             && valid_uuid(&self.plugin_generation) && valid_sha256(&self.sha256)
             && (1..=MAX_MODULE_BYTES).contains(&self.size_bytes)
-            && self.platform == "windows-x86_64"
+            && self.platform == concat!("windows-", env!("BLOADER_BUILD_TARGET_ARCH"))
             && matches!(self.phase.as_str(), "preload" | "ready")
             && valid_mod_relative_path(&self.relative_path)
     }

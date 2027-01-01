@@ -6,6 +6,7 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 #[cfg(test)]
@@ -263,37 +264,40 @@ fn persona_rgba_png(original: &[u8], decoded: &RgbaImage) -> Result<(Vec<u8>, bo
 // texture in the generated Persona. The ZIP/PNG on disk stays unchanged.
 // Block-average each discrete UV texel independently: generic convolution
 // across the atlas can bleed pixels between the outer, lining and edge faces.
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn cape_compat_rgba(decoded: &RgbaImage) -> RgbaImage {
     let (width, height) = decoded.dimensions();
     debug_assert!(width % 64 == 0 && height % 32 == 0 && width / 64 == height / 32);
-    let scale = width / 64;
+    let scale = (width / 64) as usize;
+    let row_bytes = width as usize * 4;
+    let block_bytes = scale * 4;
+    let n = (scale * scale) as u64;
     let mut out = RgbaImage::new(64, 32);
-    for y in 0..32 {
-        for x in 0..64 {
-            let mut premul = [0u64; 3];
-            let mut total_alpha = 0u64;
-            for sy in 0..scale {
-                for sx in 0..scale {
-                    let pixel = decoded.get_pixel(x * scale + sx, y * scale + sy).0;
-                    let a = pixel[3] as u64;
-                    total_alpha += a;
-                    for channel in 0..3 {
-                        premul[channel] += pixel[channel] as u64 * a;
-                    }
+    // Process one band of source rows at a time. Each UV texel remains
+    // independent, and premultiplied integer accumulation is unchanged.
+    for (band, dst) in decoded.as_raw().chunks_exact(row_bytes * scale)
+        .zip(out.as_mut().chunks_exact_mut(64 * 4))
+    {
+        let mut sums = [[0u64; 4]; 64];
+        for row in band.chunks_exact(row_bytes) {
+            for (sum, block) in sums.iter_mut().zip(row.chunks_exact(block_bytes)) {
+                for p in block.chunks_exact(4) {
+                    let a = p[3] as u64;
+                    sum[0] += p[0] as u64 * a;
+                    sum[1] += p[1] as u64 * a;
+                    sum[2] += p[2] as u64 * a;
+                    sum[3] += a;
                 }
             }
-            let n = (scale * scale) as u64;
-            let a = ((total_alpha + n / 2) / n) as u8;
-            let rgb = if total_alpha == 0 {
-                [0, 0, 0]
-            } else {
-                [
-                    ((premul[0] + total_alpha / 2) / total_alpha) as u8,
-                    ((premul[1] + total_alpha / 2) / total_alpha) as u8,
-                    ((premul[2] + total_alpha / 2) / total_alpha) as u8,
-                ]
-            };
-            out.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], a]));
+        }
+        for (sum, rgba) in sums.iter().zip(dst.chunks_exact_mut(4)) {
+            let a = sum[3];
+            rgba[3] = ((a + n / 2) / n) as u8;
+            if a != 0 {
+                for channel in 0..3 {
+                    rgba[channel] = ((sum[channel] + a / 2) / a) as u8;
+                }
+            }
         }
     }
     out
@@ -579,24 +583,24 @@ fn default_pack_version() -> String {
 }
 
 /// Locale file lookup inside `texts/`: the configured locale first, then en_US.
-fn localized_lang_text(files: &PackFiles, locale: &str) -> String {
+fn localized_lang_text<'a>(files: &'a PackFiles, locale: &str) -> Cow<'a, str> {
     let normalized = locale.trim().replace('-', "_");
     for candidate in [normalized.as_str(), "en_US"] {
         if candidate.is_empty() {
             continue;
         }
         if let Some(bytes) = files.get(&format!("texts/{candidate}.lang")) {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return String::from_utf8_lossy(bytes);
         }
     }
-    String::new()
+    Cow::Borrowed("")
 }
 
 fn standard_pack_manifest(
     files: &PackFiles,
     locale: &str,
     folder_name: Option<&str>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Value, String> {
     let cape = files.get("cape.json").ok_or("cape.json missing")?;
     if cape.len() > MAX_MANIFEST {
         return Err("cape manifest too large".into());
@@ -698,18 +702,45 @@ fn standard_pack_manifest(
         .as_str()
         .ok_or("cape pack localization_name missing")?;
     let text = localized_lang_text(files, locale);
+    let entries = sheet["capes"].as_array().ok_or("cape list missing")?;
+    // Large localized collections otherwise scan the same language file for
+    // every cape. Index only requested keys (not arbitrary resource text).
+    // Preserve the first occurrence even when its trimmed value is empty.
+    let translations = if entries.len() >= 8 && text.len() >= 512 {
+        let mut requested = HashMap::with_capacity(entries.len().saturating_add(2));
+        requested.insert(format!("capepack.{key}"), None);
+        requested.insert(format!("capepack.{key}.by"), None);
+        for entry in entries {
+            if let Some(stable) = entry["localization_name"].as_str() {
+                requested.insert(format!("cape.{key}.{stable}"), None);
+            }
+        }
+        let mut remaining = requested.len();
+        for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            if let Some(slot) = requested.get_mut(name) {
+                if slot.is_none() {
+                    *slot = Some(value.trim());
+                    remaining -= 1;
+                    if remaining == 0 { break; }
+                }
+            }
+        }
+        Some(requested)
+    } else {
+        None
+    };
     let localized = |key: &str| -> Option<String> {
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+        let value = match &translations {
+            Some(index) => index.get(key).copied().flatten(),
+            None => text.lines().filter_map(|line| line.split_once('='))
+                .find(|(name, _)| *name == key).map(|(_, value)| value.trim()),
+        };
+        value.filter(|value| !value.is_empty()).map(str::to_owned)
     };
     let author = sheet_author
         .or(header_author)
         .or_else(|| localized(&format!("capepack.{key}.by")))
         .unwrap_or_default();
-    let entries = sheet["capes"].as_array().ok_or("cape list missing")?;
     let capes = entries
         .iter()
         .map(|entry| {
@@ -742,11 +773,24 @@ fn standard_pack_manifest(
             )
         })
         .collect::<Result<Vec<Value>, String>>()?;
-    serde_json::to_vec(&serde_json::json!({"format_version":1,"id":id,
+    Ok(serde_json::json!({"format_version":1,"id":id,
         "name":localized(&format!("capepack.{key}")).unwrap_or_else(||name.to_owned()),
         "author":author,"version":version,"capes":capes}))
-    .map_err(|e| e.to_string())
 }
+
+fn decode_standard_pack(value: Value) -> Result<PackManifest, String> {
+    // The normalized document is already valid JSON data. Deserialize that
+    // directly for accepted packs; retain the old byte-parser diagnostic on
+    // invalid typed metadata (including its exact original line and column).
+    match PackManifest::deserialize(&value) {
+        Ok(pack) => Ok(pack),
+        Err(_) => {
+            let raw = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&raw).map_err(|e| format!("standard cape manifest invalid: {e}"))
+        }
+    }
+}
+
 const MAX_CAPES_PER_PACK: usize = 64;
 const MAX_CAPES: usize = 512;
 struct PreparedCape {
@@ -761,20 +805,22 @@ struct PreparedCape {
     persona_texture_dimensions: Option<(u32, u32)>,
 }
 fn version_parts(version: &str) -> Result<[u32; 3], String> {
-    let parts: Vec<_> = version.split('.').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|x| x.is_empty() || x.len() > 5 || !x.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("version must be major.minor.patch with numeric parts".into());
-    }
+    const SHAPE: &str = "version must be major.minor.patch with numeric parts";
+    let mut parts = version.split('.');
     let mut result = [0u32; 3];
-    for (i, part) in parts.into_iter().enumerate() {
-        result[i] = part.parse().map_err(|_| "invalid version number")?;
-        if result[i] > 65535 {
-            return Err("version parts must not exceed 65535".into());
+    for part in &mut result {
+        let value = parts.next().ok_or(SHAPE)?;
+        if value.is_empty() || value.len() > 5 { return Err(SHAPE.into()); }
+        let mut number = 0u32;
+        for digit in value.bytes() {
+            if !digit.is_ascii_digit() { return Err(SHAPE.into()); }
+            number = number * 10 + (digit - b'0') as u32;
         }
+        *part = number;
+    }
+    if parts.next().is_some() { return Err(SHAPE.into()); }
+    if result.iter().any(|&part| part > 65535) {
+        return Err("version parts must not exceed 65535".into());
     }
     Ok(result)
 }
@@ -806,25 +852,24 @@ fn normalized_rarity(value: Option<&str>) -> Result<&str, String> {
 fn valid_start_date(value: &str) -> bool {
     let b = value.as_bytes();
     if b.len() != 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || b[19] != b'Z'
-        || b.iter()
-            .enumerate()
-            .any(|(i, c)| ![4, 7, 10, 13, 16, 19].contains(&i) && !c.is_ascii_digit())
+        || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
+        || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
     {
         return false;
     }
-    let num = |a: usize, b: usize| value[a..b].parse::<u32>().unwrap_or(0);
-    (2000..=9999).contains(&num(0, 4))
-        && (1..=12).contains(&num(5, 7))
-        && (1..=31).contains(&num(8, 10))
-        && num(11, 13) < 24
-        && num(14, 16) < 60
-        && num(17, 19) < 60
+    let read = |digits: &[u8]| -> Option<u32> {
+        let mut number = 0u32;
+        for &digit in digits {
+            if !digit.is_ascii_digit() { return None; }
+            number = number * 10 + (digit - b'0') as u32;
+        }
+        Some(number)
+    };
+    let [Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)] =
+        [read(&b[..4]),read(&b[5..7]),read(&b[8..10]),read(&b[11..13]),read(&b[14..16]),read(&b[17..19])]
+        else { return false; };
+    (2000..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+        && hour <24 && minute <60 && second <60
 }
 fn stable_key(key: &str) -> bool {
     !key.is_empty()
@@ -1029,9 +1074,7 @@ impl Registry {
         } else {
             None
         };
-        let standardized = standard_pack_manifest(&files, locale, folder_name)?;
-        let pack: PackManifest = serde_json::from_slice(standardized.as_slice())
-            .map_err(|e| format!("standard cape manifest invalid: {e}"))?;
+        let pack = decode_standard_pack(standard_pack_manifest(&files, locale, folder_name)?)?;
         if !valid_uuid(&pack.id) {
             return Err("cape pack id must be a fixed UUID".into());
         }
@@ -1581,6 +1624,43 @@ mod tests {
         assert_eq!(tex.get_pixel(4, 4), &Rgba([21, 151, 230, 255]));
         assert_eq!(tex.get_pixel(13, 4), &Rgba([0, 0, 0, 0]));
     }
+    #[test]
+    fn uv_compat_row_bands_match_original_integer_box_filter() {
+        for scale in [2u32, 3, 8, 20, 32] {
+            let mut seed = scale;
+            let source = RgbaImage::from_fn(64 * scale, 32 * scale, |_, _| {
+                Rgba(std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                }))
+            });
+            let expected = RgbaImage::from_fn(64, 32, |x, y| {
+                let mut sum = [0u64; 4];
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let p = source.get_pixel(x * scale + sx, y * scale + sy).0;
+                        let a = p[3] as u64;
+                        for channel in 0..3 {
+                            sum[channel] += p[channel] as u64 * a;
+                        }
+                        sum[3] += a;
+                    }
+                }
+                let n = (scale * scale) as u64;
+                let a = sum[3];
+                Rgba([
+                    if a == 0 { 0 } else { ((sum[0] + a / 2) / a) as u8 },
+                    if a == 0 { 0 } else { ((sum[1] + a / 2) / a) as u8 },
+                    if a == 0 { 0 } else { ((sum[2] + a / 2) / a) as u8 },
+                    ((a + n / 2) / n) as u8,
+                ])
+            });
+            assert_eq!(cape_compat_rgba(&source), expected);
+        }
+        let transparent = RgbaImage::from_pixel(128, 64, Rgba([255, 22, 128, 0]));
+        assert!(cape_compat_rgba(&transparent).pixels().all(|p| p.0 == [0, 0, 0, 0]));
+    }
+
     #[test]
     fn uv_compat_downsample_keeps_separate_faces_and_alpha() {
         let mut source = RgbaImage::from_pixel(128, 64, Rgba([0, 0, 0, 0]));
@@ -2580,13 +2660,60 @@ mod tests {
         files.members.insert("texts/en_US.lang".into(), b"capepack.example.by=English Author\n".to_vec());
         files.members.insert("texts/zh_CN.lang".into(), "capepack.example.by=中文作者\n".as_bytes().to_vec());
         let output = standard_pack_manifest(&files, "zh_CN", None).unwrap();
-        let pack: PackManifest = serde_json::from_slice(&output).unwrap();
+        let pack = decode_standard_pack(output).unwrap();
         assert_eq!(pack.author, "中文作者");
         files.members.insert(
             "cape.json".into(),
             br#"{"localization_name":"example","capes":[{"localization_name":"red","texture":"cape.png","author":123}]}"#.to_vec(),
         );
         assert!(standard_pack_manifest(&files, "zh_CN", None).is_err());
+    }
+
+    #[test]
+    fn standardized_metadata_reuses_index_without_changing_first_entry_or_errors() {
+        let mut files = PackFiles { members: BTreeMap::new() };
+        let manifest = json!({
+            "format_version":1,
+            "header":{"name":"Example","uuid":TEST_PACK_UUID,"version":[1,0,0]},
+            "modules":[{"type":"cape_pack"}]
+        });
+        files.members.insert("manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+        let mut capes: Vec<Value> = (0..10).map(|i| json!({
+            "localization_name":format!("cape{i}"),"name":format!("fallback{i}"),"texture":"cape.png"
+        })).collect();
+        let sheet = json!({"localization_name":"example","capes":capes});
+        files.members.insert("cape.json".into(), serde_json::to_vec(&sheet).unwrap());
+        let mut lang = "irrelevant=other text and Unicode 中\n".repeat(32);
+        lang.push_str("cape.example.cape0=  \r\ncape.example.cape0=not first\ncape.example.cape1=中文\n");
+        files.members.insert("texts/zh_CN.lang".into(), lang.into_bytes());
+        let value = standard_pack_manifest(&files, "zh_CN", None).unwrap();
+        let pack = decode_standard_pack(value).unwrap();
+        assert_eq!(pack.capes[0].name, "fallback0");
+        assert_eq!(pack.capes[1].name, "中文");
+
+        capes = sheet["capes"].as_array().unwrap().clone();
+        capes[9]["icon"] = json!(123);
+        let sheet = json!({"localization_name":"example","capes":capes});
+        files.members.insert("cape.json".into(), serde_json::to_vec(&sheet).unwrap());
+        let value = standard_pack_manifest(&files, "zh_CN", None).unwrap();
+        let previous = serde_json::from_slice::<PackManifest>(&serde_json::to_vec(&value).unwrap())
+            .err().unwrap();
+        assert_eq!(decode_standard_pack(value).err().unwrap(),
+            format!("standard cape manifest invalid: {previous}"));
+    }
+
+    #[test]
+    fn fixed_version_and_date_parsers_keep_original_admission_order() {
+        assert_eq!(version_parts("00001.2.65535").unwrap(), [1,2,65535]);
+        assert_eq!(version_parts("99999.1.x").unwrap_err(),
+            "version must be major.minor.patch with numeric parts");
+        assert_eq!(version_parts("65536.0.0").unwrap_err(),
+            "version parts must not exceed 65535");
+        assert!(valid_start_date("2027-01-01T12:34:56Z"));
+        assert!(valid_start_date("2027-02-31T23:59:59Z")); // existing range semantics
+        assert!(!valid_start_date("2027-01-01T12:34:6xZ"));
+        assert!(!valid_start_date("2027-01-01T12:34:60Z"));
+        assert!(!valid_start_date("2027-01-01T12:34:六Z"));
     }
 
     #[test]

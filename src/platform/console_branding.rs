@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 const LOGO_SIZE: usize = 20;
 const LOGO: [[u32; LOGO_SIZE]; LOGO_SIZE] = [
     [0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x5F5F52, 0xD1D2B2, 0xCCCFB3, 0x59594E, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000],
@@ -75,21 +77,26 @@ fn compose_centered(logo: Vec<String>, logo_width: usize, ansi: bool) -> Vec<Str
     let logo_top = (height - logo_height) / 2;
     let art_top = (height - art_height) / 2;
     let mut lines = Vec::with_capacity(height + 1);
+    let mut logo = logo.into_iter();
 
     for row in 0..height {
-        let left = if row >= logo_top && row < logo_top + logo_height {
-            logo[row - logo_top].clone()
+        // Consume each already-rendered row instead of formatting a copy.
+        let mut line = if row >= logo_top && row < logo_top + logo_height {
+            logo.next().unwrap_or_default()
         } else {
             " ".repeat(logo_width)
         };
-        let right = if row >= art_top && row < art_top + art_height {
+        line.push_str("  ");
+        if row >= art_top && row < art_top + art_height {
             let art_row = row - art_top;
             let (r, g, b) = wordmark_color(art_row);
-            color_text(BLOADER_ART[art_row], r, g, b, ansi)
-        } else {
-            String::new()
-        };
-        lines.push(format!("{left}  {right}"));
+            if ansi {
+                let _ = write!(line, "\x1b[38;2;{r};{g};{b}m{}\x1b[0m", BLOADER_ART[art_row]);
+            } else {
+                line.push_str(BLOADER_ART[art_row]);
+            }
+        }
+        lines.push(line);
     }
     lines.push(String::new());
     lines
@@ -104,7 +111,7 @@ fn render_logo(target_rows: usize, target_cols: usize, ansi: bool) -> Vec<String
     let mut rows = Vec::with_capacity(target_rows);
     for out_y in 0..target_rows {
         let src_y = out_y * LOGO_SIZE / target_rows;
-        let mut line = String::new();
+        let mut line = String::with_capacity(target_cols * 20 + 4);
         let mut active_color: Option<u32> = None;
         for out_x in 0..target_cols {
             let src_x = out_x * LOGO_SIZE / target_cols;
@@ -120,7 +127,7 @@ fn render_logo(target_rows: usize, target_cols: usize, ansi: bool) -> Vec<String
                 let r = (color >> 16) & 0xff;
                 let g = (color >> 8) & 0xff;
                 let b = color & 0xff;
-                line.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
+                let _ = write!(line, "\x1b[48;2;{r};{g};{b}m");
                 active_color = Some(color);
             }
             line.push_str("  ");

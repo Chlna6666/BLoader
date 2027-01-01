@@ -39,10 +39,10 @@ pub(super) fn plan_mods<I: AsRef<str>, D: AsRef<[String]>>(
     nodes: &[ModNode<I, D>],
     already_ready: &HashSet<String>,
 ) -> LoadPlan {
-    let mut by_id = HashMap::<String, Provider>::with_capacity(nodes.len());
+    let mut by_id = HashMap::<Cow<'_, str>, Provider>::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         by_id
-            .entry(node.id.as_ref().trim().to_ascii_lowercase())
+            .entry(folded(node.id.as_ref()))
             .and_modify(|slot| *slot = Provider::Duplicate(index))
             .or_insert(Provider::Unique(index));
     }
@@ -66,7 +66,7 @@ pub(super) fn plan_mods<I: AsRef<str>, D: AsRef<[String]>>(
                 continue;
             };
             let required = folded(dep);
-            if already_ready.contains(required.as_ref()) {
+            if !already_ready.is_empty() && already_ready.contains(required.as_ref()) {
                 frame.next_dependency += 1;
                 continue;
             }
@@ -115,7 +115,7 @@ pub(super) fn plan_mods<I: AsRef<str>, D: AsRef<[String]>>(
 fn enter<I: AsRef<str>, D>(
     index: usize,
     nodes: &[ModNode<I, D>],
-    ids: &HashMap<String, Provider>,
+    ids: &HashMap<Cow<'_, str>, Provider>,
     state: &mut [State],
     errors: &mut [Option<String>],
     stack: &mut Vec<Visit>,
@@ -155,6 +155,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preserves_casefold_duplicates_and_dependency_error_detail() {
+        let mods = [
+            node("native", &[" runtime "]),
+            node("RUNTIME", &[]),
+            node("runtime", &[]),
+            node("独立", &[]),
+        ];
+        let plan = plan_mods(&mods, &HashSet::new());
+        assert_eq!(plan.order, [3]);
+        assert_eq!(plan.rejected.len(), 3);
+        assert_eq!(plan.rejected[0].1, "native requires  runtime : empty or duplicated Mod ID: runtime");
+    }
     #[test]
     fn orders_native_mods_after_their_runtime() {
         let mods = [node("ClientMod", &["BLRuntime"]), node("BLRuntime", &[])];

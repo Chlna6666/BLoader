@@ -1171,11 +1171,12 @@ fn load_ready_mods(mut hot_mods: Vec<HotMod>) {
 }
 
 fn is_dll_path(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("dll"))
+    // Reject other package resources before a file-system metadata lookup.
+    // An accepted .dll must still be a file, as before.
+    path.extension()
+        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("dll"))
         == Some(true)
+        && path.is_file()
 }
 
 fn dll_key(path: &Path) -> String {

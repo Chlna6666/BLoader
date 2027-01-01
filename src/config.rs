@@ -287,52 +287,54 @@ pub fn ensure_config_watcher() {
     }
 }
 
+// Schema completeness depends only on top-level keys, not on serializing
+// every already-decoded path, mod, credential and nested redirection again.
+// The test below ties this list to Config's serialized default schema.
+const REQUIRED_CONFIG_KEYS: &[&str] = &[
+    "enable_debug_console", "enable_redirection", "redirection_root",
+    "file_redirections", "mods", "disable_mod_loading", "enable_network_hooks",
+    "enable_p2p_redirection", "p2p_target_ip", "network_listen_port",
+    "enable_mc_bug_fix", "network_log_hex_bytes", "network_verbose",
+    "network_ignore_ports", "enable_cosmetics", "enable_community_capes",
+    "enable_crash_capture", "log_level", "log_archive_days", "default_locale",
+    "enable_custom_cloud_saves", "custom_cloud_saves_root",
+    "custom_cloud_saves_quota_mb", "custom_cloud_saves_s3_endpoint",
+    "custom_cloud_saves_s3_bucket", "custom_cloud_saves_s3_region",
+    "custom_cloud_saves_s3_prefix", "custom_cloud_saves_s3_path_style",
+    "custom_cloud_saves_webdav_endpoint", "custom_cloud_saves_credential",
+    "custom_cloud_saves_webdav_prefix", "custom_cloud_saves_isolate_users",
+];
+
 fn is_config_file_outdated(content: &str, loaded_cfg: &Config) -> bool {
-    let Ok(disk_val) = serde_json::from_str::<serde_json::Value>(content) else {
+    let Ok(serde_json::Value::Object(disk_obj)) = serde_json::from_str(content) else {
         return true;
     };
-    let Ok(loaded_val) = serde_json::to_value(loaded_cfg) else {
-        return false;
-    };
-
-    let (Some(disk_obj), Some(loaded_obj)) = (disk_val.as_object(), loaded_val.as_object()) else {
-        return true;
-    };
-
-    if REMOVED_CONFIG_KEYS
-        .iter()
-        .any(|key| disk_obj.contains_key(*key))
-    {
-        return true;
-    }
-
-    for key in loaded_obj.keys() {
-        if !disk_obj.contains_key(key) {
-            return true;
-        }
-    }
-
-    false
+    // Keep the original JSON parser and object admission semantics. Only
+    // the redundant typed serialization and value allocations are removed.
+    REMOVED_CONFIG_KEYS.iter().any(|key| disk_obj.contains_key(*key))
+        || REQUIRED_CONFIG_KEYS.iter().any(|key| !disk_obj.contains_key(*key))
+        || (loaded_cfg.vanilla_skin_pack_redirect.is_some()
+            && !disk_obj.contains_key("vanilla_skin_pack_redirect"))
+        || (loaded_cfg.audit_resource_packs.is_some()
+            && !disk_obj.contains_key("audit_resource_packs"))
 }
 
 fn merged_config_json(content: Option<&str>, config: &Config) -> std::io::Result<String> {
-    let mut output = content
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    let typed = serde_json::to_value(config)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let typed = typed
-        .as_object()
-        .ok_or_else(|| std::io::Error::other("serialized config is not a JSON object"))?;
-
+    let mut output = match content.and_then(|content| serde_json::from_str(content).ok()) {
+        Some(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    let serde_json::Value::Object(typed) = serde_json::to_value(config)
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+    else {
+        return Err(std::io::Error::other("serialized config is not a JSON object"));
+    };
     for key in REMOVED_CONFIG_KEYS {
         output.remove(*key);
     }
-    for (key, value) in typed {
-        output.insert(key.clone(), value.clone());
-    }
-
+    // Move both maps from their existing Values instead of deep-cloning
+    // launcher-owned fields and newly serialized BLoader-owned fields.
+    output.extend(typed);
     serde_json::to_string_pretty(&output)
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
@@ -355,7 +357,7 @@ impl Config {
         }
 
         if let Ok(content) = fs::read_to_string(&config_path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Config>(&content) {
+            if let Ok(cfg) = serde_json::from_str::<Config>(&content) {
                 if is_config_file_outdated(&content, &cfg) {
                     if file_io_policy::writes_allowed() {
                         logging::info_message(&format!("[config] Discovered outdated config.json schema; synchronizing BLoader-owned fields without deleting launcher-owned fields at {}", config_path.display()));
@@ -450,6 +452,33 @@ pub fn config_file_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn required_config_schema_matches_serialized_fields_and_optional_keys() {
+        let default = Config::default();
+        let value = serde_json::to_value(&default).unwrap();
+        let fields = value.as_object().unwrap();
+        let expected = REQUIRED_CONFIG_KEYS.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let actual = fields.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(expected, actual);
+        assert!(!is_config_file_outdated(&value.to_string(), &default));
+
+        for key in REQUIRED_CONFIG_KEYS {
+            let mut partial = value.clone();
+            partial.as_object_mut().unwrap().remove(*key);
+            assert!(is_config_file_outdated(&partial.to_string(), &default), "missing {key}");
+        }
+        let mut optional = default;
+        optional.audit_resource_packs = Some(false);
+        optional.vanilla_skin_pack_redirect = Some("skin_packs/custom".into());
+        assert!(is_config_file_outdated(&value.to_string(), &optional));
+        let serialized = serde_json::to_value(&optional).unwrap();
+        assert!(!is_config_file_outdated(&serialized.to_string(), &optional));
+        for key in ["audit_resource_packs", "vanilla_skin_pack_redirect"] {
+            let mut partial = serialized.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(is_config_file_outdated(&partial.to_string(), &optional));
+        }
+    }
     #[test]
     fn config_accepts_launcher_runtime_fields_only() {
         let config: Config = serde_json::from_str(

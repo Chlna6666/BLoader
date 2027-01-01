@@ -5,6 +5,9 @@
 // bypasses in-process VEH/SEH handlers) as a minidump plus symbolicated text
 // and JSON reports. First-chance fatal exceptions are logged with a stack so
 // cross-DLL access violations can be located even when something handles them.
+#[path = "../../../src/platform/symbol_buffer.rs"]
+mod symbol_buffer;
+
 use std::collections::HashSet;
 use std::env;
 use std::ffi::CStr;
@@ -22,14 +25,14 @@ use windows::Win32::Foundation::{
     CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, EXCEPTION_BREAKPOINT, HANDLE, HMODULE,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    AddrModeFlat, ADDRESS64, CONTEXT, CONTEXT_ALL_AMD64, CREATE_PROCESS_DEBUG_EVENT,
+    AddrModeFlat, ADDRESS64, CONTEXT, CREATE_PROCESS_DEBUG_EVENT,
     CREATE_THREAD_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess,
     DebugActiveProcessStop, EXCEPTION_DEBUG_EVENT, EXCEPTION_POINTERS, EXCEPTION_RECORD,
     EXIT_PROCESS_DEBUG_EVENT, GetThreadContext, IMAGEHLP_LINEW64, LOAD_DLL_DEBUG_EVENT,
     MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpNormal,
     MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
-    MiniDumpWriteDump, STACKFRAME64, SYMBOL_INFO_PACKAGEW, SYMOPT_DEFERRED_LOADS,
-    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, StackWalk64, SymCleanup, SymFromAddrW,
+    MiniDumpWriteDump, STACKFRAME64, SYMOPT_DEFERRED_LOADS,
+    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, StackWalk64, SymCleanup,
     SymFunctionTableAccess64, SymGetLineFromAddrW64, SymGetModuleBase64, SymInitializeW,
     SymRefreshModuleList, SymSetOptions, WaitForDebugEvent,
 };
@@ -39,12 +42,34 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleInformation, K32GetModuleFileNameExW,
     K32GetProcessImageFileNameW, MODULEINFO,
 };
-use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64;
+#[cfg(target_arch = "x86_64")]
+use windows::Win32::System::{
+    Diagnostics::Debug::CONTEXT_ALL_AMD64 as CONTEXT_ALL_NATIVE,
+    SystemInformation::IMAGE_FILE_MACHINE_AMD64 as IMAGE_FILE_MACHINE_NATIVE,
+};
+#[cfg(target_arch = "aarch64")]
+use windows::Win32::System::{
+    Diagnostics::Debug::CONTEXT_ALL_ARM64 as CONTEXT_ALL_NATIVE,
+    SystemInformation::IMAGE_FILE_MACHINE_ARM64 as IMAGE_FILE_MACHINE_NATIVE,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
     THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
 };
 use windows::core::{PCSTR, PCWSTR};
+
+// Windows' native CONTEXT requires 16-byte alignment, including ARM64.
+#[repr(align(16))]
+struct AlignedContext(CONTEXT);
+
+impl std::ops::Deref for AlignedContext {
+    type Target = CONTEXT;
+    fn deref(&self) -> &CONTEXT { &self.0 }
+}
+
+impl std::ops::DerefMut for AlignedContext {
+    fn deref_mut(&mut self) -> &mut CONTEXT { &mut self.0 }
+}
 
 const MAX_FIRST_CHANCE_ENTRIES: u32 = 64;
 
@@ -163,6 +188,10 @@ impl Target {
             OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
                 .map_err(|error| format!("OpenProcess failed: {error}"))?
         };
+        if let Err(error) = verify_target_architecture(process) {
+            close_handle(process);
+            return Err(error);
+        }
         Ok(Self {
             pid,
             process,
@@ -197,6 +226,62 @@ impl Drop for Target {
         }
         close_handle(self.process);
     }
+}
+
+
+/// Do not pass a context of another architecture to GetThreadContext or DbgHelp.
+fn verify_target_architecture(process: HANDLE) -> Result<(), String> {
+    type QueryMachine = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+    let query = unsafe {
+        GetModuleHandleW(windows::core::w!("kernel32.dll")).ok()
+            .and_then(|module| GetProcAddress(module, PCSTR(b"IsWow64Process2\0".as_ptr())))
+            .map(|procedure| std::mem::transmute::<_, QueryMachine>(procedure))
+    };
+    let mut guest = 0u16;
+    let mut host = 0u16;
+    if let Some(query) = query
+        && unsafe { query(process, &mut guest, &mut host) } != 0
+    {
+        let machine = if guest == 0 { host } else { guest };
+        if machine != IMAGE_FILE_MACHINE_NATIVE.0 {
+            return Err(format!("Target process machine 0x{machine:04X} does not match this crash logger"));
+        }
+        if host == 0xAA64 {
+            // Windows can report an ARM64EC process as x64. Read the executable
+            // identity as well; refuse unsupported hybrid PE images.
+            let mut path = vec![0u16; 32768];
+            let len = unsafe { K32GetModuleFileNameExW(Some(process), None, &mut path) } as usize;
+            if len == 0 || len >= path.len() {
+                return Err("Cannot verify executable machine of Windows-on-ARM target".into());
+            }
+            use std::os::windows::ffi::OsStringExt;
+            let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..len]));
+            if executable_machine(&path) != Some(IMAGE_FILE_MACHINE_NATIVE.0) {
+                return Err("Target PE machine is unknown, hybrid, or incompatible".into());
+            }
+        }
+        return Ok(());
+    }
+    // Retain the existing Wine/x64 fallback on older compatible API surfaces.
+    #[cfg(target_arch = "x86_64")]
+    if query.is_none() || is_wine_process() {
+        return Ok(());
+    }
+    Err("Cannot verify target process architecture; refusing debug attach".into())
+}
+
+fn executable_machine(path: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" { return None; }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().ok()?) as u64;
+    if offset < 64 || offset.checked_add(6)? > file.metadata().ok()?.len() { return None; }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut header = [0u8; 6];
+    file.read_exact(&mut header).ok()?;
+    (&header[..4] == b"PE\0\0").then(|| u16::from_le_bytes([header[4], header[5]]))
 }
 
 fn close_handle(handle: HANDLE) {
@@ -450,9 +535,9 @@ fn record_first_chance(
     };
     match thread {
         Ok(thread) => {
-            let mut context = CONTEXT::default();
-            context.ContextFlags = CONTEXT_ALL_AMD64;
-            if unsafe { GetThreadContext(thread, &mut context) }.is_ok() {
+            let mut context = AlignedContext(CONTEXT::default());
+            context.ContextFlags = CONTEXT_ALL_NATIVE;
+            if unsafe { GetThreadContext(thread, &mut context.0) }.is_ok() {
                 text.push_str(&format_stack(&stack_trace(target, thread, &context), 2));
             } else {
                 text.push_str("  stack=<GetThreadContext failed>\n");
@@ -497,10 +582,10 @@ fn capture_second_chance_inner(
     out_dir: &Path,
     loader_version: &str,
 ) -> Result<PathBuf, String> {
-    let mut context = CONTEXT::default();
-    context.ContextFlags = CONTEXT_ALL_AMD64;
+    let mut context = AlignedContext(CONTEXT::default());
+    context.ContextFlags = CONTEXT_ALL_NATIVE;
     unsafe {
-        GetThreadContext(thread, &mut context)
+        GetThreadContext(thread, &mut context.0)
             .map_err(|error| format!("GetThreadContext failed: {error}"))?;
     }
 
@@ -599,7 +684,7 @@ fn capture_second_chance_inner(
         target.pid,
         thread_id,
         json_escape(&exception_module),
-        json_escape(&module_basename(&exception_module)),
+        json_escape(module_basename(&exception_module)),
         json_escape(&exception_symbol),
         json_escape(&parameters),
         environment.json,
@@ -620,18 +705,51 @@ fn capture_second_chance_inner(
     Ok(report_path)
 }
 
-fn is_mod_module_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("\\mods\\") || lower.contains("/mods/")
+// All needles below start with an ASCII path delimiter; only the
+// subsequent component bytes require case-insensitive comparison.
+#[cfg_attr(bloader_optimize, optimize(speed))]
+fn find_ascii_path_component(path: &str, needle: &[u8]) -> Option<usize> {
+    let bytes = path.as_bytes();
+    let first = *needle.first()?;
+    bytes.iter().enumerate().find_map(|(offset, &byte)| {
+        if byte != first { return None; }
+        bytes.get(offset..offset + needle.len())
+            .filter(|candidate| candidate.eq_ignore_ascii_case(needle))
+            .map(|_| offset)
+    })
 }
-
-fn module_basename(path: &str) -> String {
-    match path.rsplit(['\\', '/']).next() {
-        Some(name) => name.to_string(),
-        None => path.to_string(),
+#[cfg_attr(bloader_optimize, optimize(speed))]
+fn append_redacted_user_path(path: &str, output: &mut String) {
+    // Preserve the existing priority: Windows style before Unix style,
+    // and replace only the first matching user segment.
+    for (separator, segment, slash) in [
+        (b"\\users\\".as_slice(), "\\Users\\<user>", "\\"),
+        (b"/users/".as_slice(), "/users/<user>", "/"),
+    ] {
+        if let Some(index) = find_ascii_path_component(path, separator) {
+            // The matched delimiters are ASCII, so slice bounds are UTF-8 boundaries.
+            let after = &path[index + separator.len()..];
+            output.push_str(&path[..index]);
+            output.push_str(segment);
+            if let Some(next) = after.find(slash) {
+                output.push_str(&after[next..]);
+            }
+            return;
+        }
     }
+    output.push_str(path);
 }
 
+fn is_mod_module_path(path: &str) -> bool {
+    find_ascii_path_component(path, b"\\mods\\").is_some()
+        || find_ascii_path_component(path, b"/mods/").is_some()
+}
+
+fn module_basename(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn suspect_mod_frames(stack: &str) -> (Vec<String>, Option<usize>) {
     let mut names: Vec<String> = Vec::new();
     let mut first = None;
@@ -645,20 +763,13 @@ fn suspect_mod_frames(stack: &str) -> (Vec<String>, Option<usize>) {
             continue;
         }
         let name = module_basename(module_path);
-        let mut duplicate = false;
-        for existing in names.iter() {
-            if existing.eq_ignore_ascii_case(&name) {
-                duplicate = true;
-                break;
-            }
-        }
-        if duplicate {
+        if names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
             continue;
         }
         if first.is_none() {
             first = Some(frame_index);
         }
-        names.push(name);
+        names.push(name.to_owned());
     }
     (names, first)
 }
@@ -713,10 +824,10 @@ fn write_minidump(
         NumberParameters: record.NumberParameters,
         ExceptionInformation: record.ExceptionInformation,
     };
-    let mut context_copy = *context;
+    let mut context_copy = AlignedContext(*context);
     let mut pointers = EXCEPTION_POINTERS {
         ExceptionRecord: &mut record_copy,
-        ContextRecord: &mut context_copy,
+        ContextRecord: &mut context_copy.0,
     };
     let info = MINIDUMP_EXCEPTION_INFORMATION {
         ThreadId: thread_id,
@@ -769,22 +880,7 @@ fn symbolize_address(target: &mut Target, address: usize) -> String {
 }
 
 fn symbol_name_from_address(process: HANDLE, address: usize) -> Option<String> {
-    unsafe {
-        let mut displacement = 0u64;
-        let mut package = SYMBOL_INFO_PACKAGEW::default();
-        package.si.SizeOfStruct = std::mem::size_of_val(&package.si) as u32;
-        package.si.MaxNameLen = package.name.len() as u32;
-        SymFromAddrW(
-            process,
-            address as u64,
-            Some(&mut displacement),
-            &mut package.si,
-        )
-        .ok()?;
-        let name_len = package.si.NameLen as usize;
-        let name = String::from_utf16_lossy(&package.name[..name_len.min(package.name.len())]);
-        Some(format!("{name}+0x{displacement:X}"))
-    }
+    symbol_buffer::symbol_name_from_address(process, address)
 }
 
 fn source_line_from_address(process: HANDLE, address: usize) -> Option<String> {
@@ -812,21 +908,25 @@ unsafe extern "system" fn stackwalk_get_module_base(process: HANDLE, address: u6
 fn stack_trace(target: &mut Target, thread: HANDLE, context: &CONTEXT) -> String {
     let _ = ensure_symbols_initialized(target);
     let process = target.process;
-    let mut ctx = *context;
+    let mut ctx = AlignedContext(*context);
+    #[cfg(target_arch = "x86_64")]
+    let (pc, fp, sp) = (ctx.Rip, ctx.Rbp, ctx.Rsp);
+    #[cfg(target_arch = "aarch64")]
+    let (pc, fp, sp) = (ctx.Pc, unsafe { ctx.Anonymous.X[29] }, ctx.Sp);
     let mut frame = STACKFRAME64 {
         AddrPC: ADDRESS64 {
-            Offset: ctx.Rip,
+            Offset: pc,
             Segment: 0,
             Mode: AddrModeFlat,
         },
         AddrReturn: ADDRESS64::default(),
         AddrFrame: ADDRESS64 {
-            Offset: ctx.Rbp,
+            Offset: fp,
             Segment: 0,
             Mode: AddrModeFlat,
         },
         AddrStack: ADDRESS64 {
-            Offset: ctx.Rsp,
+            Offset: sp,
             Segment: 0,
             Mode: AddrModeFlat,
         },
@@ -843,11 +943,11 @@ fn stack_trace(target: &mut Target, thread: HANDLE, context: &CONTEXT) -> String
     for index in 0..64 {
         let result = unsafe {
             StackWalk64(
-                IMAGE_FILE_MACHINE_AMD64.0 as u32,
+                IMAGE_FILE_MACHINE_NATIVE.0 as u32,
                 process,
                 thread,
                 &mut frame,
-                &mut ctx as *mut _ as *mut _,
+                &mut ctx.0 as *mut _ as *mut _,
                 None,
                 Some(stackwalk_function_table_access),
                 Some(stackwalk_get_module_base),
@@ -871,13 +971,15 @@ fn stack_trace(target: &mut Target, thread: HANDLE, context: &CONTEXT) -> String
 }
 
 fn format_stack(stack: &str, indent: usize) -> String {
-    let pad = " ".repeat(indent.min(16));
+    let pad = &"                "[..indent.min(16)];
     if stack == "<empty>" || stack.starts_with('<') {
         return format!("  stack={stack}\n");
     }
     let mut text = String::from("  stack:\n");
     for line in stack.lines().take(64) {
-        let _ = writeln!(text, "{pad}{line}");
+        text.push_str(pad);
+        text.push_str(line);
+        text.push('\n');
     }
     text
 }
@@ -975,12 +1077,22 @@ fn loaded_modules_text(process: HANDLE) -> String {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn register_dump(ctx: &CONTEXT) -> String {
     format!(
         "rip=0x{:X}\r\nrsp=0x{:X}\r\nrbp=0x{:X}\r\nrax=0x{:X}\r\nrbx=0x{:X}\r\nrcx=0x{:X}\r\nrdx=0x{:X}\r\nrsi=0x{:X}\r\nrdi=0x{:X}\r\nr8=0x{:X}\r\nr9=0x{:X}\r\nr10=0x{:X}\r\nr11=0x{:X}\r\nr12=0x{:X}\r\nr13=0x{:X}\r\nr14=0x{:X}\r\nr15=0x{:X}",
         ctx.Rip, ctx.Rsp, ctx.Rbp, ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.R8,
         ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15
     )
+}
+
+#[cfg(target_arch = "aarch64")]
+fn register_dump(ctx: &CONTEXT) -> String {
+    let mut result = format!("pc=0x{:X}\r\nsp=0x{:X}\r\ncpsr=0x{:X}", ctx.Pc, ctx.Sp, ctx.Cpsr);
+    for (index, register) in unsafe { ctx.Anonymous.X }.iter().enumerate() {
+        let _ = write!(result, "\r\nx{index}=0x{register:X}");
+    }
+    result
 }
 
 fn pwstr_to_string(ptr: *mut u16) -> String {
@@ -996,24 +1108,33 @@ fn pwstr_to_string(ptr: *mut u16) -> String {
     }
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn json_escape(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if (other as u32) < 0x20 => {
-                let _ = write!(&mut out, "\\u{:04X}", other as u32);
-            }
-            other => {
-                let _ = write!(&mut out, "{other}");
-            }
+    let mut out = String::with_capacity(value.len().saturating_add(2));
+    out.push('"');
+    let mut start = 0;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => "\\u00",
+            _ => continue,
+        };
+        // Escaped bytes are ASCII and therefore UTF-8 boundaries.
+        out.push_str(&value[start..index]);
+        out.push_str(escaped);
+        if byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t') {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 15) as usize] as char);
         }
+        start = index + 1;
     }
-    out.push_str("\"");
+    out.push_str(&value[start..]);
+    out.push('"');
     out
 }
 
@@ -1077,15 +1198,16 @@ fn sanitize_field(value: &str, max: usize) -> String {
         };
         if character.is_whitespace() {
             if !previous_was_space && !output.is_empty() {
-                output.push_str(" ");
+                output.push(' ');
             }
             previous_was_space = true;
         } else {
-            let _ = write!(&mut output, "{character}");
+            output.push(character);
             previous_was_space = false;
         }
     }
-    output.trim().to_string()
+    if output.ends_with(' ') { output.pop(); }
+    output
 }
 
 fn wine_string_export(module: HMODULE, name: &[u8]) -> Option<String> {
@@ -1141,28 +1263,23 @@ fn process_image_path(process: HANDLE) -> String {
     String::from_utf16_lossy(&long[..len])
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn redact_user_path(path: &str) -> String {
-    let lower = path.to_ascii_lowercase();
-    for (separator, segment, slash) in [
-        ("\\users\\", "\\Users\\<user>", "\\"),
-        ("/users/", "/users/<user>", "/"),
-    ] {
-        if let Some(index) = lower.find(separator) {
-            let after = &path[index + separator.len()..];
-            if let Some(next) = after.find(slash) {
-                return format!("{}{}{}", &path[..index], segment, &after[next..]);
-            }
-            return format!("{}{}", &path[..index], segment);
-        }
-    }
-    path.to_string()
+    let mut output = String::with_capacity(path.len());
+    append_redacted_user_path(path, &mut output);
+    output
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn game_installation_scope(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("\\users\\") || lower.contains("/users/") || lower.contains("/home/") {
+    if find_ascii_path_component(path, b"\\users\\").is_some()
+        || find_ascii_path_component(path, b"/users/").is_some()
+        || find_ascii_path_component(path, b"/home/").is_some()
+    {
         "user-profile"
-    } else if lower.contains("\\program files") || lower.contains("\\programdata\\") {
+    } else if find_ascii_path_component(path, b"\\program files").is_some()
+        || find_ascii_path_component(path, b"\\programdata\\").is_some()
+    {
         "machine-shared"
     } else {
         "custom-directory"
@@ -1211,31 +1328,19 @@ fn read_windows_version_value(value: &str) -> String {
 }
 
 fn redact_line_user_path(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    for (separator, segment, slash) in [
-        ("\\users\\", "\\Users\\<user>", "\\"),
-        ("/users/", "/users/<user>", "/"),
-    ] {
-        if let Some(index) = lower.find(separator) {
-            let after = &line[index + separator.len()..];
-            if let Some(next) = after.find(slash) {
-                return format!("{}{}{}", &line[..index], segment, &after[next..]);
-            }
-            return format!("{}{}", &line[..index], segment);
-        }
-    }
-    line.to_string()
+    redact_user_path(line)
 }
 
+#[cfg_attr(bloader_optimize, optimize(speed))]
 fn redact_text_user_paths(text: &str) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(text.len());
     let mut first = true;
     for line in text.lines() {
         if !first {
             output.push_str("\r\n");
         }
         first = false;
-        output.push_str(&redact_line_user_path(line));
+        append_redacted_user_path(line, &mut output);
     }
     output
 }
@@ -1317,12 +1422,13 @@ fn collect_environment(target: &Target) -> EnvironmentSummary {
     let logger_pid = unsafe { GetCurrentProcessId() };
     let timestamp_utc = Utc::now().to_rfc3339();
 
+    let target_arch = std::env::consts::ARCH;
     let text = format!(
-        "runtime={runtime_kind}\r\nos_name={os_name}\r\nos_version={os_version}\r\nos_build={os_build}\r\nprocessor_arch={processor_arch}\r\ncpu_count={cpu_count}\r\ncpu_model={cpu_model}\r\ngame_version={}\r\ngame_exe={game_exe}\r\ngame_installation_scope={scope}\r\nmulti_user={multi_user}\r\nlocal_user_profiles={user_profiles}\r\ntarget_arch=x86_64\r\nos_env={os_env}\r\nlocale={locale}\r\nwine_version={wine_version}\r\nwine_build_id={wine_build_id}\r\nhost_system={host_system}\r\nhost_release={host_release}\r\nlogger_pid={logger_pid}\r\ntimestamp_utc={timestamp_utc}",
+        "runtime={runtime_kind}\r\nos_name={os_name}\r\nos_version={os_version}\r\nos_build={os_build}\r\nprocessor_arch={processor_arch}\r\ncpu_count={cpu_count}\r\ncpu_model={cpu_model}\r\ngame_version={}\r\ngame_exe={game_exe}\r\ngame_installation_scope={scope}\r\nmulti_user={multi_user}\r\nlocal_user_profiles={user_profiles}\r\ntarget_arch={target_arch}\r\nos_env={os_env}\r\nlocale={locale}\r\nwine_version={wine_version}\r\nwine_build_id={wine_build_id}\r\nhost_system={host_system}\r\nhost_release={host_release}\r\nlogger_pid={logger_pid}\r\ntimestamp_utc={timestamp_utc}",
         sanitize_field(&target.game_version, 64)
     );
     let json = format!(
-        "{{\n    \"runtime\": {},\n    \"os_name\": {},\n    \"os_version\": {},\n    \"os_build\": {},\n    \"processor_arch\": {},\n    \"cpu_count\": {},\n    \"cpu_model\": {},\n    \"game_version\": {},\n    \"game_exe\": {},\n    \"game_installation_scope\": {},\n    \"multi_user\": {multi_user},\n    \"local_user_profiles\": {user_profiles},\n    \"target_arch\": \"x86_64\",\n    \"os_env\": {},\n    \"locale\": {},\n    \"wine_version\": {},\n    \"wine_build_id\": {},\n    \"host_system\": {},\n    \"host_release\": {},\n    \"logger_pid\": {logger_pid},\n    \"timestamp_utc\": {}\n  }}",
+        "{{\n    \"runtime\": {},\n    \"os_name\": {},\n    \"os_version\": {},\n    \"os_build\": {},\n    \"processor_arch\": {},\n    \"cpu_count\": {},\n    \"cpu_model\": {},\n    \"game_version\": {},\n    \"game_exe\": {},\n    \"game_installation_scope\": {},\n    \"multi_user\": {multi_user},\n    \"local_user_profiles\": {user_profiles},\n    \"target_arch\": \"{target_arch}\",\n    \"os_env\": {},\n    \"locale\": {},\n    \"wine_version\": {},\n    \"wine_build_id\": {},\n    \"host_system\": {},\n    \"host_release\": {},\n    \"logger_pid\": {logger_pid},\n    \"timestamp_utc\": {}\n  }}",
         json_escape(&runtime_kind),
         json_escape(&os_name),
         json_escape(&os_version),
@@ -1387,4 +1493,30 @@ fn write_startup_error(out_dir: &Path, message: &str) {
     );
     let _ = fs::write(&path, text);
     eprintln!("BLoaderCrashLogger: {message}");
+}
+
+
+#[cfg(test)]
+mod report_text_tests {
+    use super::*;
+
+    #[test]
+    fn path_redaction_preserves_existing_delimiter_priority_and_unicode() {
+        assert_eq!(redact_user_path(r"C:\UsErS\中文\game.exe"), r"C:\Users\<user>\game.exe");
+        assert_eq!(redact_line_user_path("/Users/名字/game.exe"), "/users/<user>/game.exe");
+        assert_eq!(redact_user_path(r"/users/first/path C:\Users\second\other"),
+            r"/users/first/path C:\Users\<user>\other");
+        assert_eq!(redact_user_path(r"D:\data\game.exe"), r"D:\data\game.exe");
+        assert_eq!(redact_text_user_paths("/users/名字/test\nC:\\Users\\alice\\x\r\n"),
+            "/users/<user>/test\r\nC:\\Users\\<user>\\x");
+        assert_eq!(redact_text_user_paths(""), "");
+    }
+
+    #[test]
+    fn report_mod_suspects_remain_unique_in_first_frame_order() {
+        let stack = "#2 C:\\Game\\Mods\\Foo.dll+0x1\r\n#3 /game/mods/foo.DLL+0x2\n#4 /game/Mods/中文.dll+0x3";
+        assert_eq!(suspect_mod_frames(&stack), (vec!["Foo.dll".into(), "中文.dll".into()], Some(2)));
+        assert!(!is_mod_module_path(r"C:\Game\modstuff\foo.dll"));
+        assert_eq!(game_installation_scope(r"C:\PROGRAMDATA\Game"), "machine-shared");
+    }
 }

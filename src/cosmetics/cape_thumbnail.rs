@@ -73,15 +73,15 @@ struct Face {
 
 #[derive(Clone)]
 struct Frame {
-    /// Straight RGB for covered pixels; alpha is 1.0 when covered else 0.0.
-    pixels: Vec<[f32; 4]>,
+    /// Source RGB bytes with alpha 255 when covered, otherwise 0.
+    pixels: Vec<[u8; 4]>,
     depth: Vec<f32>,
 }
 
 impl Frame {
     fn new() -> Self {
         Self {
-            pixels: vec![[0.0; 4]; RENDER_SIZE * RENDER_SIZE],
+            pixels: vec![[0; 4]; RENDER_SIZE * RENDER_SIZE],
             depth: vec![f32::INFINITY; RENDER_SIZE * RENDER_SIZE],
         }
     }
@@ -654,12 +654,7 @@ fn rasterize(frame: &mut Frame, camera: &Camera, face: &Face, texture: &RgbaImag
                 if source[3] as f32 / 255.0 <= ALPHA_CUTOFF {
                     continue;
                 }
-                frame.pixels[index] = [
-                    source[0] as f32 / 255.0,
-                    source[1] as f32 / 255.0,
-                    source[2] as f32 / 255.0,
-                    1.0,
-                ];
+                frame.pixels[index] = [source[0], source[1], source[2], 255];
                 frame.depth[index] = z;
             }
         }
@@ -677,10 +672,10 @@ fn downsample(frame: &Frame) -> RgbaImage {
                 for sx in 0..SUPERSAMPLE {
                     let index = (y * SUPERSAMPLE + sy) * RENDER_SIZE + (x * SUPERSAMPLE + sx);
                     let pixel = frame.pixels[index];
-                    if pixel[3] > 0.0 {
-                        total[0] += pixel[0];
-                        total[1] += pixel[1];
-                        total[2] += pixel[2];
+                    if pixel[3] > 0 {
+                        total[0] += pixel[0] as f32 / 255.0;
+                        total[1] += pixel[1] as f32 / 255.0;
+                        total[2] += pixel[2] as f32 / 255.0;
                         covered += 1;
                     }
                 }
@@ -811,6 +806,61 @@ mod tests {
             dummy > 5_000,
             "card dummy must remain visible around the cape"
         );
+    }
+
+    #[test]
+    fn compact_frame_box_filter_keeps_float_rounding_and_transparent_black() {
+        let mut frame = Frame::new();
+        let mut seed = 71u32;
+        for pixel in &mut frame.pixels {
+            *pixel = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            });
+            pixel[3] = if pixel[3] < 128 { 0 } else { 255 };
+        }
+        let expected = RgbaImage::from_fn(SIZE as u32, SIZE as u32, |x, y| {
+            let mut total = [0.0f32; 3];
+            let mut covered = 0u32;
+            for sy in 0..SUPERSAMPLE {
+                for sx in 0..SUPERSAMPLE {
+                    let pixel = frame.pixels[(y as usize * SUPERSAMPLE + sy) * RENDER_SIZE
+                        + x as usize * SUPERSAMPLE + sx];
+                    let rgba = pixel.map(|v| v as f32 / 255.0);
+                    if rgba[3] > 0.0 {
+                        for c in 0..3 {
+                            total[c] += rgba[c];
+                        }
+                        covered += 1;
+                    }
+                }
+            }
+            if covered == 0 {
+                return Rgba([0; 4]);
+            }
+            let inv = 1.0 / covered as f32;
+            Rgba([
+                (total[0] * inv * 255.0 + 0.5) as u8,
+                (total[1] * inv * 255.0 + 0.5) as u8,
+                (total[2] * inv * 255.0 + 0.5) as u8,
+                ((covered as f32 / (SUPERSAMPLE * SUPERSAMPLE) as f32) * 255.0 + 0.5) as u8,
+            ])
+        });
+        assert_eq!(downsample(&frame), expected);
+        assert_eq!(frame.pixels.len() * size_of::<[u8; 4]>(), 1024 * 1024);
+        assert_eq!(frame.depth.len() * size_of::<f32>(), 1024 * 1024);
+    }
+
+    #[test]
+    fn compact_frame_preserves_cape_alpha_cutoff() {
+        let renderer = CapeThumbnailer::new(solid_dummy([0, 0, 0, 0])).unwrap();
+        let render = |alpha| {
+            let cape = RgbaImage::from_pixel(64, 32, Rgba([220, 30, 40, alpha]));
+            image::load_from_memory(&renderer.render_png(&cape).unwrap())
+                .unwrap().into_rgba8()
+        };
+        assert!(render(10).pixels().all(|p| p.0 == [0; 4]));
+        assert!(render(11).pixels().any(|p| p.0[3] > 0));
     }
 
     #[test]

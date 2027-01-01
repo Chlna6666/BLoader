@@ -34,6 +34,11 @@ pub unsafe extern "system" fn DllMain(
             crate::platform::utils::set_loader_module_handle(hinstance.0 as usize);
             crate::platform::utils::set_exe_cwd();
             crate::platform::logging::note_process_start();
+            #[cfg(target_arch = "aarch64")]
+            if crate::platform::runtime_environment::prime_detection().is_wine() {
+                logging::write_bootstrap_marker("dllmain.unsupported reason=arm64-wine-unverified");
+                return 0;
+            }
             crate::platform::crash_report::install_early();
 
             let static_process_attach = !reserved.is_null();

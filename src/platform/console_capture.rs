@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{GetLastError, SetLastError};
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{PCSTR, w};
@@ -149,7 +149,7 @@ pub fn install_crt_fwrite_capture() {
         return;
     }
     let target = fwrite_address as *const () as *mut c_void;
-    match unsafe { MinHook::create_hook(target, intercept_crt_fwrite as *mut c_void) } {
+    match unsafe { Hook::create_hook(target, intercept_crt_fwrite as *mut c_void) } {
         Ok(original) => {
             // Store the original and the exact ucrtbase FILE* addresses
             // before enabling the detour for other native logger threads.
@@ -158,7 +158,7 @@ pub fn install_crt_fwrite_capture() {
             CRT_STDERR.store(stderr_stream as usize, Ordering::Release);
             UCRT_FILENO.store(fileno_address as usize, Ordering::Release);
             UCRT_OSFHANDLE.store(osfhandle_address as usize, Ordering::Release);
-            match unsafe { MinHook::enable_hook(target) } {
+            match unsafe { Hook::enable_hook(target) } {
                 Ok(()) => {
                     CRT_FWRITE_READY.store(true, Ordering::Release);
                     logging::scoped_debug_message(
@@ -167,7 +167,7 @@ pub fn install_crt_fwrite_capture() {
                     );
                 }
                 Err(error) => {
-                    let _ = unsafe { MinHook::remove_hook(target) };
+                    let _ = unsafe { Hook::remove_hook(target) };
                     CRT_FWRITE_ORIGINAL.store(0, Ordering::Release);
                     CRT_STDOUT.store(0, Ordering::Release);
                     CRT_STDERR.store(0, Ordering::Release);
@@ -224,14 +224,14 @@ pub fn install_crt_write_capture() {
             &MSVCRT_OSFHANDLE
         };
         let target = address as *const () as *mut c_void;
-        match unsafe { MinHook::create_hook(target, detour) } {
+        match unsafe { Hook::create_hook(target, detour) } {
             Ok(trampoline) => {
                 original.store(trampoline as usize, Ordering::Release);
                 osfhandle.store(osfhandle_address as usize, Ordering::Release);
-                match unsafe { MinHook::enable_hook(target) } {
+                match unsafe { Hook::enable_hook(target) } {
                     Ok(()) => { ready.store(true, Ordering::Release); }
                     Err(error) => {
-                        let _ = unsafe { MinHook::remove_hook(target) };
+                        let _ = unsafe { Hook::remove_hook(target) };
                         original.store(0, Ordering::Release);
                         osfhandle.store(0, Ordering::Release);
                         logging::scoped_debug_message("console-capture",
@@ -393,19 +393,19 @@ pub fn install() {
             if kernel.is_invalid() { continue; }
             let Some(target) = (unsafe { GetProcAddress(kernel, PCSTR(name.as_ptr())) }) else { continue };
             let target = target as *const () as *mut c_void;
-            match unsafe { MinHook::create_hook(target, replacement) } {
+            match unsafe { Hook::create_hook(target, replacement) } {
                 Ok(trampoline) => {
                     // Publish the trampoline BEFORE enabling the detour.
                     // Other native loader/logger threads may already emit
                     // WriteConsole/WriteFile concurrently at startup.
                     original.store(trampoline as usize, Ordering::Release);
-                    match unsafe { MinHook::enable_hook(target) } {
+                    match unsafe { Hook::enable_hook(target) } {
                         Ok(()) => {
                             installed += 1;
                             break;
                         }
                         Err(error) => {
-                            let _ = unsafe { MinHook::remove_hook(target) };
+                            let _ = unsafe { Hook::remove_hook(target) };
                             original.store(0, Ordering::Release);
                             logging::scoped_warn_message(
                                 "console-capture",

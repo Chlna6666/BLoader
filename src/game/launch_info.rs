@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use minhook::MinHook;
+use crate::platform::hook::Hook;
 use parking_lot::{Mutex, RwLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -180,7 +180,7 @@ pub fn install(game_dir: &Path) -> bool {
         return false;
     }
 
-    if let Err(error) = unsafe { MinHook::enable_all_hooks() } {
+    if let Err(error) = unsafe { Hook::enable_all_hooks() } {
         HOOK_INSTALLED.store(false, Ordering::Release);
         logging::scoped_warn_message(
             "launch-info",
@@ -275,7 +275,7 @@ unsafe fn hook_kernel_export(
         return false;
     }
 
-    match MinHook::create_hook(target as *mut c_void, detour) {
+    match Hook::create_hook(target as *mut c_void, detour) {
         Ok(trampoline) => {
             original.store(trampoline as usize, Ordering::Release);
             true

@@ -17,8 +17,8 @@ use windows::Win32::System::Diagnostics::Debug::{
     EXCEPTION_EXECUTE_HANDLER, EXCEPTION_POINTERS, IMAGEHLP_LINEW64, KDHELP64,
     MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpNormal,
     MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo, MiniDumpWriteDump,
-    RtlCaptureStackBackTrace, STACKFRAME64, SYMBOL_INFO_PACKAGEW, SYMOPT_DEFERRED_LOADS,
-    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, SetUnhandledExceptionFilter, StackWalk64, SymFromAddrW,
+    RtlCaptureStackBackTrace, STACKFRAME64, SYMOPT_DEFERRED_LOADS,
+    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, SetUnhandledExceptionFilter, StackWalk64,
     SymFunctionTableAccess64, SymGetLineFromAddrW64, SymGetModuleBase64, SymInitializeW,
     SymSetOptions,
 };
@@ -27,7 +27,10 @@ use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleInformation, MODULEINFO,
 };
-use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64;
+#[cfg(target_arch = "x86_64")]
+use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64 as IMAGE_FILE_MACHINE_NATIVE;
+#[cfg(target_arch = "aarch64")]
+use windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64 as IMAGE_FILE_MACHINE_NATIVE;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
 };
@@ -206,8 +209,13 @@ unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTE
         let context = &*(*exception).ContextRecord;
         (context.Rip as usize, context.Rsp as usize, context.Rbp as usize)
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (rip, rsp, rbp) = (0usize, 0usize, 0usize);
+    #[cfg(target_arch = "aarch64")]
+    let (pc, sp, fp) = if (*exception).ContextRecord.is_null() {
+        (0usize, 0usize, 0usize)
+    } else {
+        let context = &*(*exception).ContextRecord;
+        (context.Pc as usize, context.Sp as usize, context.Anonymous.X[29] as usize)
+    };
     let _ = write!(
         &mut line,
         "phase=first_chance code=0x{code:08X} flags=0x{:08X} thread={} fault=0x{fault:X} ",
@@ -226,9 +234,15 @@ unsafe fn observe_first_chance_game_exception(exception: *const EXCEPTION_POINTE
         Some(rva) => { let _ = write!(&mut line, "loader_rva=0x{rva:X} "); }
         None => { let _ = line.write_str("loader_rva=- "); }
     }
+    #[cfg(target_arch = "x86_64")]
     let _ = write!(
         &mut line,
         "access={access} target=0x{target:X} rip=0x{rip:X} rsp=0x{rsp:X} rbp=0x{rbp:X}\r\n",
+    );
+    #[cfg(target_arch = "aarch64")]
+    let _ = write!(
+        &mut line,
+        "access={access} target=0x{target:X} pc=0x{pc:X} sp=0x{sp:X} fp=0x{fp:X}\r\n",
     );
     let mut handle = &witness.file;
     let _ = handle.write_all(&line.data[..line.len]);
@@ -894,6 +908,12 @@ fn attribution_identity(attribution: &CrashAttribution) -> Option<mod_diagnostic
 }
 
 fn sanitize_file_component(value: &str) -> String {
+    if value.is_empty() {
+        return "unknown".to_string();
+    }
+    if value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
+        return value.to_owned();
+    }
     let result = value
         .chars()
         .map(|value| {
@@ -1206,31 +1226,42 @@ fn exception_frame_addresses(
     exception: *const EXCEPTION_POINTERS,
     loader_lock_sensitive: bool,
 ) -> Vec<usize> {
-    #[cfg(target_arch = "x86_64")]
     unsafe {
         if exception.is_null() || (*exception).ContextRecord.is_null() {
             return capture_current_frames();
         }
+        let source = &*(*exception).ContextRecord;
+        #[cfg(target_arch = "x86_64")]
+        let (pc, fp, sp) = (source.Rip, source.Rbp, source.Rsp);
+        #[cfg(target_arch = "aarch64")]
+        let (pc, fp, sp) = (source.Pc, source.Anonymous.X[29], source.Sp);
         if loader_lock_sensitive {
-            return vec![(*(*exception).ContextRecord).Rip as usize];
+            return vec![pc as usize];
         }
 
         let process = GetCurrentProcess();
         let thread = GetCurrentThread();
-        let mut context = *(*exception).ContextRecord;
+        // The Windows ARM64 CONTEXT ABI has a 16-byte alignment requirement.
+        #[repr(align(16))]
+        struct AlignedContext(windows::Win32::System::Diagnostics::Debug::CONTEXT);
+        let mut context = AlignedContext(*source);
         let mut frame = STACKFRAME64 {
             AddrPC: ADDRESS64 {
-                Offset: context.Rip,
+                Offset: pc,
                 Segment: 0,
                 Mode: AddrModeFlat,
             },
             AddrReturn: ADDRESS64::default(),
             AddrFrame: ADDRESS64 {
-                Offset: context.Rbp,
+                Offset: fp,
                 Segment: 0,
                 Mode: AddrModeFlat,
             },
-            AddrStack: ADDRESS64::default(),
+            AddrStack: ADDRESS64 {
+                Offset: sp,
+                Segment: 0,
+                Mode: AddrModeFlat,
+            },
             AddrBStore: ADDRESS64::default(),
             FuncTableEntry: std::ptr::null_mut(),
             Params: [0; 4],
@@ -1243,11 +1274,11 @@ fn exception_frame_addresses(
         let mut frames = Vec::new();
         for _ in 0..62 {
             let result = StackWalk64(
-                IMAGE_FILE_MACHINE_AMD64.0 as u32,
+                IMAGE_FILE_MACHINE_NATIVE.0 as u32,
                 process,
                 thread,
                 &mut frame,
-                &mut context as *mut _ as *mut _,
+                &mut context.0 as *mut _ as *mut _,
                 None,
                 Some(stackwalk_function_table_access),
                 Some(stackwalk_get_module_base),
@@ -1265,11 +1296,6 @@ fn exception_frame_addresses(
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (exception, loader_lock_sensitive);
-        capture_current_frames()
-    }
 }
 
 fn capture_current_frames() -> Vec<usize> {
@@ -1386,10 +1412,17 @@ fn register_dump(exception: *const EXCEPTION_POINTERS) -> String {
         );
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = exception;
-        "<unsupported-arch>".to_string()
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if exception.is_null() || (*exception).ContextRecord.is_null() {
+            return "<unavailable>".to_string();
+        }
+        let ctx = &*(*exception).ContextRecord;
+        let mut result = format!("pc=0x{:X}\r\nsp=0x{:X}\r\ncpsr=0x{:X}", ctx.Pc, ctx.Sp, ctx.Cpsr);
+        for (index, register) in ctx.Anonymous.X.iter().enumerate() {
+            let _ = write!(result, "\r\nx{index}=0x{register:X}");
+        }
+        result
     }
 }
 
@@ -1421,7 +1454,8 @@ fn external_logger_path(module_handle: usize) -> Option<PathBuf> {
         let module_path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
         let module_dir = module_path.parent()?;
         let logger_path = module_dir.join("BLoaderCrashLogger.exe");
-        logger_path.exists().then_some(logger_path)
+        (crate::platform::utils::pe_machine(&logger_path) == Some(IMAGE_FILE_MACHINE_NATIVE.0))
+            .then_some(logger_path)
     }
 }
 
@@ -1480,25 +1514,8 @@ fn ensure_symbols_initialized() -> bool {
 }
 
 fn symbol_name_from_address(address: usize) -> Option<String> {
-    unsafe {
-        let process = GetCurrentProcess();
-        let mut displacement = 0u64;
-        let mut package = SYMBOL_INFO_PACKAGEW::default();
-        package.si.SizeOfStruct = std::mem::size_of_val(&package.si) as u32;
-        package.si.MaxNameLen = package.name.len() as u32;
-
-        SymFromAddrW(
-            process,
-            address as u64,
-            Some(&mut displacement),
-            &mut package.si,
-        )
-        .ok()?;
-
-        let name_len = package.si.NameLen as usize;
-        let name = String::from_utf16_lossy(&package.name[..name_len.min(package.name.len())]);
-        Some(format!("{name}+0x{displacement:X}"))
-    }
+    let process = unsafe { GetCurrentProcess() };
+    crate::platform::symbol_buffer::symbol_name_from_address(process, address)
 }
 
 fn source_line_from_address(address: usize) -> Option<String> {
@@ -1536,6 +1553,13 @@ fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
 #[cfg(test)]
 mod passive_witness_tests {
     use super::*;
+
+    #[test]
+    fn safe_filename_keeps_ascii_and_replaces_one_character_at_a_time() {
+        assert_eq!(sanitize_file_component("mod-Name_2.0"), "mod-Name_2.0");
+        assert_eq!(sanitize_file_component(""), "unknown");
+        assert_eq!(sanitize_file_component("模😀/a"), "___a");
+    }
 
     #[test]
     fn only_tracked_fatal_exceptions_are_witnessed() {
