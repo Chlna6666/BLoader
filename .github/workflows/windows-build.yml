@@ -1,10 +1,9 @@
 name: Windows Build
 
+# The release workflow now builds and verifies both architectures on normal
+# pushes and pull requests. Retain this raw compile-only workflow for manual
+# diagnostics without running duplicate builds on every commit.
 on:
-  push:
-    branches: [master]
-  pull_request:
-    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -12,8 +11,20 @@ permissions:
 
 jobs:
   build:
-    name: Build BLoader (Windows x64)
-    runs-on: windows-latest
+    name: Build BLoader (Windows ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            machine: "8664"
+            artifact: BLoader-windows-x64
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            machine: "AA64"
+            artifact: BLoader-windows-arm64-experimental
+    runs-on: windows-2025
     timeout-minutes: 30
 
     steps:
@@ -23,7 +34,24 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
+
+      - name: Prepare cross toolchain
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles "LLVM/bin"
+          foreach ($tool in @("clang.exe", "llvm-lib.exe")) {
+            if (-not (Test-Path (Join-Path $llvm $tool))) {
+              throw "Missing LLVM ARM64 build prerequisite: $tool"
+            }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvm"
+          Add-Content -Path $env:GITHUB_ENV -Value "AR_aarch64_pc_windows_msvc=$(Join-Path $llvm 'llvm-lib.exe')"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vs) { throw "Missing MSVC ARM64 cross tools" }
 
       - name: Rust versions
         shell: pwsh
@@ -33,13 +61,56 @@ jobs:
 
       - name: Build release
         shell: pwsh
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --lib --target ${{ matrix.target }}
+
+      - name: Build crash logger
+        shell: pwsh
+        run: cargo build --locked --release --manifest-path tools/bloader_crash_logger/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Verify binaries without loading them
+        shell: pwsh
+        run: |
+          $expected = [Convert]::ToUInt16('${{ matrix.machine }}', 16)
+          foreach ($binary in @(
+            "target/${{ matrix.target }}/release/BLoader.dll",
+            "tools/bloader_crash_logger/target/${{ matrix.target }}/release/BLoaderCrashLogger.exe"
+          )) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($binary))
+            try {
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Invalid DOS header: $binary" }
+              $reader.BaseStream.Position = 0x3C
+              $offset = $reader.ReadUInt32()
+              if ($offset -lt 64 -or [uint64]$offset + 26 -gt $reader.BaseStream.Length) {
+                throw "Invalid PE header offset: $binary"
+              }
+              $reader.BaseStream.Position = $offset
+              if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne $expected) {
+                throw "PE architecture mismatch: $binary"
+              }
+              $sections = $reader.ReadUInt16()
+              $reader.BaseStream.Position = [uint64]$offset + 20
+              $optionalSize = $reader.ReadUInt16()
+              $characteristics = $reader.ReadUInt16()
+              $magic = $reader.ReadUInt16()
+              $expectedDll = $binary.EndsWith('.dll')
+              if ($sections -eq 0 -or $optionalSize -lt 112 -or $magic -ne 0x20B -or
+                  ([uint64]$offset + 24 + $optionalSize + 40 * [uint64]$sections) -gt $reader.BaseStream.Length -or
+                  ($characteristics -band 2) -eq 0 -or
+                  (($characteristics -band 0x2000) -ne 0) -ne $expectedDll) {
+                throw "Invalid native executable/DLL PE structure: $binary"
+              }
+            } finally {
+              $reader.Dispose()
+            }
+            Get-FileHash -LiteralPath $binary -Algorithm SHA256
+          }
 
       - name: Upload BLoader artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BLoader-windows-x64
+          name: ${{ matrix.artifact }}
           if-no-files-found: error
           path: |
-            target/x86_64-pc-windows-msvc/release/BLoader.dll
-            target/x86_64-pc-windows-msvc/release/BLoader.pdb
+            target/${{ matrix.target }}/release/BLoader.dll
+            target/${{ matrix.target }}/release/BLoader.pdb
+            tools/bloader_crash_logger/target/${{ matrix.target }}/release/BLoaderCrashLogger.exe

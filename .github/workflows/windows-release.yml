@@ -9,12 +9,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
+    name: Windows ${{ matrix.arch }} package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,16 +31,46 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
-          components: rustfmt
+          targets: ${{ matrix.target }}
+
+      - name: Set up package validator
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned packaging dependencies
+        run: python -m pip install -r scripts/requirements-release.txt
+
+      - name: Prepare ARM64 cross toolchain
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles "LLVM/bin"
+          foreach ($tool in @("clang.exe", "llvm-lib.exe", "llvm-readobj.exe")) {
+            if (-not (Test-Path (Join-Path $llvm $tool))) { throw "Missing LLVM build prerequisite: $tool" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvm"
+          Add-Content -Path $env:GITHUB_ENV -Value "AR_aarch64_pc_windows_msvc=$(Join-Path $llvm 'llvm-lib.exe')"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vs) { throw "Missing MSVC ARM64 cross tools" }
+
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          python -c "import tomllib, pathlib, os; v=tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version']; assert os.environ['GITHUB_REF_NAME']=='v'+v, 'tag/version mismatch'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ". -> target"
-          shared-key: windows-x64-msvc
-          cache-targets: "true"
-          cache-on-failure: "true"
+          workspaces: |
+            . -> target
+            tools/bloader_crash_logger -> target
+          shared-key: windows-release-${{ matrix.target }}
+          cache-targets: "false"
+          cache-on-failure: "false"
 
       - name: Rust versions
         shell: pwsh
@@ -39,138 +78,91 @@ jobs:
           rustc -Vv
           cargo -V
 
-      - name: Format working tree for validation
-        run: cargo fmt --all
+      - name: Run native x64 unit tests
+        if: matrix.arch == 'x64'
+        run: cargo test --locked --lib --target x86_64-pc-windows-msvc
 
-      - name: Run tests
-        run: cargo test --lib --target x86_64-pc-windows-msvc
-
+      # ARM64 is compile-only on an x64 runner.
       - name: Build release DLL
-        run: cargo build --release --lib --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --lib --target ${{ matrix.target }}
 
       - name: Build release crash logger
-        run: cargo build --release --manifest-path tools/bloader_crash_logger/Cargo.toml --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --manifest-path tools/bloader_crash_logger/Cargo.toml --target ${{ matrix.target }}
 
-      - name: Validate DLL and exports
+      - name: Validate DLL exports without loading
         shell: pwsh
         run: |
-          $dll = "target\x86_64-pc-windows-msvc\release\BLoader.dll"
-          if (-not (Test-Path $dll)) { throw "Missing $dll" }
-          $size = (Get-Item $dll).Length
-          if ($size -lt 65536) { throw "BLoader.dll is unexpectedly small: $size" }
-
-          $dumpbinPath = $null
-          $dumpbinCommand = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
-          if ($dumpbinCommand) {
-            $dumpbinPath = $dumpbinCommand.Source
-          }
-
-          if (-not $dumpbinPath) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            if (Test-Path $vswhere) {
-              $installationPath = & $vswhere `
-                -latest `
-                -products * `
-                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-                -property installationPath
-              if ($installationPath) {
-                $msvcRoot = Join-Path $installationPath "VC\Tools\MSVC"
-                $dumpbinPath = Get-ChildItem $msvcRoot -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
-                  Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
-                  Select-Object -ExpandProperty FullName -First 1
-              }
-            }
-          }
-
-          if (-not $dumpbinPath) {
-            $visualStudioRoots = @(
-              "${env:ProgramFiles}\Microsoft Visual Studio",
-              "${env:ProgramFiles(x86)}\Microsoft Visual Studio"
-            ) | Where-Object { Test-Path $_ }
-            foreach ($root in $visualStudioRoots) {
-              $candidate = Get-ChildItem $root -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
-                Select-Object -First 1
-              if ($candidate) {
-                $dumpbinPath = $candidate.FullName
-                break
-              }
-            }
-          }
-
-          if (-not $dumpbinPath) { throw "dumpbin.exe not found in PATH or installed Visual Studio instances" }
-          Write-Host "Using dumpbin: $dumpbinPath"
-          $exports = & $dumpbinPath /exports $dll | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with exit code $LASTEXITCODE" }
-          $names = @(
-            $exports -split "`r?`n" | ForEach-Object {
-              if ($_ -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
-            }
-          )
-          if ("DllMain" -notin $names) { throw "Missing DLL entry export: DllMain" }
-          foreach ($forbidden in @("bl_i18n_current_locale", "bl_register_d3d12_render_callback")) {
+          $reader = Join-Path $env:ProgramFiles 'LLVM/bin/llvm-readobj.exe'
+          if (-not (Test-Path $reader)) { throw 'llvm-readobj.exe missing' }
+          $dll = "target/${{ matrix.target }}/release/BLoader.dll"
+          $exports = & $reader --coff-exports $dll | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'DLL export inspection failed' }
+          $names = @($exports -split '\r?\n' | ForEach-Object {
+            if ($_ -match '^\s*Name:\s*(\S+)\s*$') { $Matches[1] }
+          })
+          if ('DllMain' -notin $names) { throw 'Missing DLL entry export: DllMain' }
+          foreach ($forbidden in @('bl_i18n_current_locale', 'bl_register_d3d12_render_callback')) {
             if ($forbidden -in $names) { throw "Removed legacy BL ABI export reappeared: $forbidden" }
           }
-          $exports | Set-Content "target\x86_64-pc-windows-msvc\release\exports.txt"
 
-      - name: Stage release layout
+      - name: Verify and package matching native images
         shell: pwsh
         env:
-          BLOADER_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BLOADER_SOURCE_SHA: ${{ github.sha }}
         run: |
-          New-Item -ItemType Directory -Path target\release -Force | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\BLoader.dll target\release\BLoader.dll -Force
-          Copy-Item tools\bloader_crash_logger\target\x86_64-pc-windows-msvc\release\BLoaderCrashLogger.exe target\release\BLoaderCrashLogger.exe -Force
-          ./scripts/package-release.ps1
+          $packageArgs = @('-Architecture','${{ matrix.arch }}','-OutputDirectory','dist')
+          if ($env:GITHUB_REF -like 'refs/tags/*') { $packageArgs += @('-Tag', $env:GITHUB_REF_NAME) }
+          ./scripts/package-release.ps1 @packageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload DLL
+      - name: Upload architecture-specific packages and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: BLoader-windows-x64
+          name: BLoader-release-package-${{ matrix.arch }}
           path: |
-            target/x86_64-pc-windows-msvc/release/BLoader.dll
-            target/x86_64-pc-windows-msvc/release/exports.txt
-            target/release/BLoaderCrashLogger.exe
-            dist/BLoader-*/BLoader.dll.sha256
-            dist/BLoader-*/BLoaderCrashLogger.exe.sha256
-            dist/BLoader-*/manifest.json
-            README.md
-            CHANGELOG.md
-          if-no-files-found: error
-
-      - name: Upload package
-        uses: actions/upload-artifact@v4
-        with:
-          name: BLoader-release-package
-          path: |
+            dist/*.zst
             dist/*.zip
-            dist/*.zip.sha256
+            dist/*.sha256
           if-no-files-found: error
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release/v')
-        shell: pwsh
+      - name: Upload raw development artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BLoader-release-raw-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/BLoader.dll
+            target/${{ matrix.target }}/release/BLoader.pdb
+            tools/bloader_crash_logger/target/${{ matrix.target }}/release/BLoaderCrashLogger.exe
+          if-no-files-found: error
+
+  publish:
+    name: Verify both architectures and publish one release
+    needs: [windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: bloader-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r scripts/requirements-release.txt
+      - name: Validate updater and archive contract
+        run: python -m unittest discover -s scripts/tests -v
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: BLoader-release-package-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both exact release asset sets
+        run: python scripts/package-release.py verify --directory dist --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA"
+      - name: Publish validated release
         env:
           GH_TOKEN: ${{ github.token }}
+        # Publishing ARM64 build outputs does not assert game compatibility.
         run: |
-          $archive = Get-ChildItem dist\*.zip | Select-Object -First 1
-          if (-not $archive) { throw "Release archive not found" }
-          $checksum = Get-Item "$($archive.FullName).sha256"
-
-          if ($env:GITHUB_REF -like "refs/tags/*") {
-            $tag = $env:GITHUB_REF_NAME
-            gh release create $tag `
-              $archive.FullName `
-              $checksum.FullName `
-              --verify-tag `
-              --title "BLoader $tag" `
-              --generate-notes
-          } else {
-            $tag = $env:GITHUB_REF_NAME.Substring("release/".Length)
-            gh release create $tag `
-              $archive.FullName `
-              $checksum.FullName `
-              --target master `
-              --title "BLoader $tag" `
-              --generate-notes
-          }
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "BLoader $GITHUB_REF_NAME" --generate-notes --notes "Windows x64 and experimental ARM64 (compile-only; game compatibility is not yet validated). ZST files are for architecture-specific automatic updates; ZIP files are for developers."

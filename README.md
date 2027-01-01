@@ -4,8 +4,8 @@
 
 BLoader 是面向 Minecraft Bedrock 的开源 Rust Mod 加载器，以 `BLoader.dll` 进入游戏进程，负责原生 Mod 装载、日志捕获、崩溃诊断、文件重定向，以及与 BMCBL 配套的 Windows GDK 多账号会话和可选自定义云存档。
 
-- 目标平台：Windows 10/11 x64
-- 编译目标：`x86_64-pc-windows-msvc`
+- 目标平台：Windows 10/11 x64，Windows ARM64（实验性，仅编译验证）
+- 发布架构：`x86_64-pc-windows-msvc` 与 `aarch64-pc-windows-msvc`（实验性）
 - crate 类型：`cdylib`
 - 当前版本：以 `Cargo.toml` 的 `[package].version` 为唯一来源
 - 许可证：GPL-3.0
@@ -170,30 +170,70 @@ Release DLL：
 target\x86_64-pc-windows-msvc\release\BLoader.dll
 ```
 
-本地打包：
+Release 默认保留体积优先的优化级别。Rust 1.101 及以上自动启用少量经对照测试的
+函数级 `#[optimize(speed)]`；旧版工具链保持原来的编译行为。需要测量与关闭函数级
+标记的 A/B 构建时，可在当前构建会话设置 `BLOADER_DISABLE_FUNCTION_OPTIMIZE=1`，
+测完移除该环境变量。该选项同样适用于崩溃记录器，不改变运行时配置或游戏行为。
+### Windows ARM64 交叉编译（实验性，仅编译验证）
+
+需安装 MSVC ARM64 工具链、Windows SDK 和 LLVM（含 clang、llvm-lib）。
+在 x64 Windows 中使用本机 LLVM 的安装路径，仅设置当前构建会话：
 
 ```powershell
-New-Item -ItemType Directory target\release -Force | Out-Null
-Copy-Item target\x86_64-pc-windows-msvc\release\BLoader.dll target\release\BLoader.dll -Force
-.\scripts\package-release.ps1
+rustup target add aarch64-pc-windows-msvc
+$env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+$env:AR_aarch64_pc_windows_msvc = "C:\Program Files\LLVM\bin\llvm-lib.exe"
+cargo build --release --lib --locked --target aarch64-pc-windows-msvc
+cargo build --release --manifest-path tools/bloader_crash_logger/Cargo.toml --locked --target aarch64-pc-windows-msvc
 ```
+
+ARM64 DLL 只适用于原生 ARM64 游戏进程；Windows on ARM 转译运行的 x64 游戏
+仍然需要 x64 DLL。ARM64 的启动门控和 native hook 后端尚未经过 ARM64 实机运行验证，
+ARM64 BLoader 当前拒绝 Wine/Proton，原生 ARM64 的 virtual Mod 需要纯 ARM64 PE（不兼容 ARM64EC/ARM64X）；Windows App Runtime 的 unpackaged x64 自动挂载尚未移植。ARM64 BRK 门控拒绝无法确认的 CPU 上下文与单步状态。
+Windows 发布工作流分别编译 x64 和 ARM64，并验证 DLL 与崩溃日志工具的 PE 架构。
+ARM64 发布包仍是实验性的，不代表游戏或 Mod 已经通过实机验证。
+
+本地打包（使用对应 target 的 Release 产物；仅静态读取，不加载 DLL 或启动游戏）：
+
+```powershell
+python -m pip install -r scripts/requirements-release.txt
+.\scripts\package-release.ps1 -Architecture x64 -OutputDirectory dist
+.\scripts\package-release.ps1 -Architecture arm64 -OutputDirectory dist
+python scripts/package-release.py verify --directory dist --tag v0.2.137
+```
+
+最后一条命令的 tag 应与当前 Cargo.toml 版本一致。输出目录已有同名文件时，打包会拒绝覆盖。
 
 ## GitHub Actions 与发布产物
 
-`.github/workflows/windows-release.yml` 在 Windows Runner 上执行格式检查、单元测试、Release DLL 构建、导出验证、打包、SHA-256 和 Artifact/Release 发布。
+`.github/workflows/windows-release.yml` 对 Windows x64 与 ARM64 独立编译。
+原生 x64 执行单元测试，ARM64 仅交叉编译；检查导出、PE 类型、架构、已知 CHPE 混合架构标记及版本资源。
+两种架构均成功且发布验证通过以后，仅一个发布任务在实际 tag 推送时创建对应 GitHub Release。
+tag 必须为 `v{Cargo.toml 中规范三段版本}`；普通分支和手动构建只提供 CI 产物，不创建 release/tag。
 
-发布 ZIP 内包含：
+- 自动更新（BMCBL 使用）：`BLoader-v<版本>.windows.x64.zst`、`BLoader-v<版本>.windows.arm64.zst`。
+- 开发者普通 ZIP：同名 stem 的 `.zip`，无需使用更新器即可解压。
+- 每种包均提供同名 `.sha256`，并静态验证 ZST 与 ZIP 中两份原生二进制完全一致。
 
-```text
-BLoader.dll
-BLoader.dll.sha256
-README.md
-CHANGELOG.md
-LICENSE
-manifest.json
-```
+ZIP 内包含 BLoader.dll、BLoaderCrashLogger.exe、两者独立 SHA-256、manifest.json、README、LICENSE、
+CHANGELOG 和 THIRD_PARTY_NOTICES（如仓库存在）。开发者必须选择与**游戏进程**一致的架构，
+而不是只依据启动器或 Windows 主机架构。
 
-`manifest.json` 包含版本、目标平台、构建配置、提交 SHA、DLL SHA-256 和 XUser Bridge 安全能力声明。BMCBL 下载或部署产物时应校验 ZIP 或 DLL SHA-256。
+### 自动更新协议 BLOADER1
+
+ZST 是单个有校验和且注明解压长度的 zstd frame。解压后的字节顺序固定：
+
+1. 8 字节 ASCII magic `BLOADER1`；
+2. 4 字节无符号 little-endian UTF-8 JSON manifest 长度（1 至 65,536）；
+3. JSON manifest，`name` 为 BLoader，`version` 为无 v 的规范三段版本，
+   `target` 为对应 Rust Windows target；`files` 恰好包含 BLoader.dll 与 BLoaderCrashLogger.exe，
+   每项提供正整数 `size` 和小写 SHA-256 hex `sha256`；
+4. BLoader.dll 原始字节；
+5. BLoaderCrashLogger.exe 原始字节，之后不得有多余字节。
+
+更新器按固定文件名及长度读取，不解析任意归档路径。完整验证后的 DLL 与日志工具作为一组更新。
+本协议不改变 ARM64 仍未实机验证的状态。
 
 ## 运行时日志
 
